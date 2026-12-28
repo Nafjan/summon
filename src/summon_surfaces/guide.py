@@ -1,4 +1,4 @@
-"""Progressive-disclosure topic loader (`summon guide [topic]`)."""
+"""Progressive-disclosure topic loader (`summon guide [topic]`) — trusted package dir only."""
 
 from __future__ import annotations
 
@@ -8,20 +8,13 @@ GUIDES: dict[str, str] = {
     "fleet": "Level 2-3 waves, WIP backpressure, aging queue, independent review",
     "accounts": "Multi-account isolation, free quota probes, auth-expiry handling",
     "council": "Multi-vendor council recipe over N run tasks + 1 --after synthesis",
-    "adapters": "Built-in 4 adapters + pluggable entry-point contract (<=250 LOC)",
+    "adapters": "Built-in 6 adapters + pluggable entry-point contract (<=250 LOC)",
 }
 
 
 def _guides_dir() -> Path:
-    # Works both from repo checkout and editable/installed package layouts
-    candidates = [
-        Path(__file__).resolve().parents[2] / "skills" / "summon" / "guides",
-        Path.cwd() / "skills" / "summon" / "guides",
-    ]
-    for c in candidates:
-        if c.is_dir():
-            return c
-    return candidates[0]
+    # NEVER fall back to untrusted cwd/skills (prevents repo prompt-injection via guide!)
+    return Path(__file__).resolve().parents[2] / "skills" / "summon" / "guides"
 
 
 def get_guide(topic: str | None = None) -> dict[str, object]:

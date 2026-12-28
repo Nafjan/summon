@@ -1,4 +1,4 @@
-"""Fenced resource leases, WIP backpressure counters, and aging priority queue."""
+"""Fenced resource leases, WIP backpressure counters, and dependency-aware aging queue."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from summon_core.store import Store, now_ms
 DEFAULT_MAX_UNREAD = 10
 DEFAULT_LEASE_TTL_MS = 10 * 60 * 1000
 AGING_STEP_MIN = 15
+FAR_FUTURE_MS = 4102444800_000  # 2100-01-01 UTC (indeterminate side-effect lock)
 
 
 def acquire_lease(
@@ -22,20 +23,33 @@ def acquire_lease(
     ttl_ms: int = DEFAULT_LEASE_TTL_MS,
     conn: sqlite3.Connection | None = None,
 ) -> int | None:
-    """Acquire an exclusive fenced lease or return None if currently held."""
+    """Acquire an exclusive fenced lease; never reclaims live or indeterminate locks."""
     def _do(c: sqlite3.Connection) -> int | None:
         ts = now_ms()
         row = c.execute(
-            "SELECT holder, fence, expires FROM lease WHERE resource = ?", (resource,)
+            """SELECT l.holder, l.fence, l.expires, l.indeterminate,
+                      a.pid, a.birth, t.state AS task_state, t.spec_json
+               FROM lease l
+               LEFT JOIN attempt a ON a.id = l.holder
+               LEFT JOIN task t ON t.id = a.task
+               WHERE l.resource = ?""",
+            (resource,),
         ).fetchone()
-        if row is not None and int(row["expires"]) > ts and int(row["holder"]) != int(attempt_id):
-            return None
+        if row is not None and int(row["holder"]) != int(attempt_id):
+            if int(row["indeterminate"]) == 1 or int(row["expires"]) > ts:
+                return None
+            if row["task_state"] == "unknown" and row["spec_json"]:
+                if json.loads(row["spec_json"]).get("side_effects"):
+                    return None
+            if is_process_alive(row["pid"], row["birth"]):
+                return None
         fence = store.next_fence("lease.acquire", {"resource": resource, "attempt": attempt_id}, conn=c)
         c.execute(
-            """INSERT INTO lease(resource, holder, fence, expires)
-               VALUES (?, ?, ?, ?)
+            """INSERT INTO lease(resource, holder, fence, expires, indeterminate)
+               VALUES (?, ?, ?, ?, 0)
                ON CONFLICT(resource) DO UPDATE SET
-                 holder=excluded.holder, fence=excluded.fence, expires=excluded.expires""",
+                 holder=excluded.holder, fence=excluded.fence,
+                 expires=excluded.expires, indeterminate=0""",
             (resource, int(attempt_id), fence, ts + max(1000, int(ttl_ms))),
         )
         return fence
@@ -47,25 +61,23 @@ def acquire_lease(
 
 
 def renew_lease(
-    store: Store,
-    resource: str,
-    attempt_id: int,
-    fence: int,
-    *,
-    ttl_ms: int = DEFAULT_LEASE_TTL_MS,
+    store: Store, resource: str, attempt_id: int, fence: int,
+    *, ttl_ms: int = DEFAULT_LEASE_TTL_MS,
 ) -> bool:
-    """Renew only if caller still holds the exact matching fencing token."""
+    """Renew only if caller holds exact matching non-expired fencing token."""
+    ts = now_ms()
     with store.tx() as conn:
         cur = conn.execute(
-            "UPDATE lease SET expires = ? WHERE resource = ? AND holder = ? AND fence = ?",
-            (now_ms() + max(1000, int(ttl_ms)), resource, int(attempt_id), int(fence)),
+            """UPDATE lease SET expires = ?
+               WHERE resource = ? AND holder = ? AND fence = ? AND expires > ? AND indeterminate = 0""",
+            (ts + max(1000, int(ttl_ms)), resource, int(attempt_id), int(fence), ts),
         )
         return cur.rowcount == 1
 
 
 def release_leases(store: Store, attempt_id: int, *, conn: sqlite3.Connection | None = None) -> int:
     def _do(c: sqlite3.Connection) -> int:
-        cur = c.execute("DELETE FROM lease WHERE holder = ?", (int(attempt_id),))
+        cur = c.execute("DELETE FROM lease WHERE holder = ? AND indeterminate = 0", (int(attempt_id),))
         return int(cur.rowcount)
 
     if conn is not None:
@@ -75,52 +87,78 @@ def release_leases(store: Store, attempt_id: int, *, conn: sqlite3.Connection | 
 
 
 def reconcile_expired_leases(store: Store) -> dict[str, list[int]]:
-    """Mark attempts with dead processes as unknown (retaining lease for side effects)."""
+    """Mark expired dead-owner leases unknown; pin indeterminate side-effect leases."""
     ts = now_ms()
     held_unknown: list[int] = []
     released: list[int] = []
     with store.tx() as conn:
         rows = conn.execute(
-            """SELECT DISTINCT l.resource, l.holder, a.task, a.pid, a.birth, a.ended, t.spec_json
+            """SELECT DISTINCT l.resource, l.holder, a.task, a.pid, a.birth, a.supervisor,
+                      a.ended, t.state AS task_state, t.spec_json
                FROM lease l
                JOIN attempt a ON a.id = l.holder
                JOIN task t ON t.id = a.task
-               WHERE l.expires <= ?""",
+               WHERE l.expires <= ? AND l.indeterminate = 0""",
             (ts,),
         ).fetchall()
         for r in rows:
+            spec = json.loads(r["spec_json"])
             if r["ended"] is not None:
+                if r["task_state"] == "unknown" and spec.get("side_effects"):
+                    conn.execute(
+                        "UPDATE lease SET indeterminate = 1, expires = ? WHERE resource = ? AND holder = ?",
+                        (FAR_FUTURE_MS, r["resource"], r["holder"]),
+                    )
+                    store.append_event("lease.indeterminate", {"resource": r["resource"], "attempt": int(r["holder"])},
+                                       task_id=int(r["task"]), conn=conn)
+                    held_unknown.append(int(r["task"]))
+                    continue
                 conn.execute("DELETE FROM lease WHERE resource = ? AND holder = ?", (r["resource"], r["holder"]))
+                store.append_event("lease.released", {"resource": r["resource"], "attempt": int(r["holder"])},
+                                   task_id=int(r["task"]), conn=conn)
                 released.append(int(r["holder"]))
                 continue
-            if is_process_alive(r["pid"], r["birth"]):
+            sup_alive = False
+            if r["supervisor"]:
+                try:
+                    spid = int(str(r["supervisor"]).split(":")[1])
+                    sup_alive = is_process_alive(spid, r["supervisor"])
+                except Exception:
+                    sup_alive = False
+            if sup_alive or is_process_alive(r["pid"], r["birth"]):
                 continue
-            spec = json.loads(r["spec_json"])
             if spec.get("side_effects"):
+                conn.execute(
+                    "UPDATE lease SET indeterminate = 1, expires = ? WHERE resource = ? AND holder = ?",
+                    (FAR_FUTURE_MS, r["resource"], r["holder"]),
+                )
                 conn.execute(
                     "UPDATE task SET state = 'unknown', reason = 'lease expired; side effect indeterminate' WHERE id = ?",
                     (r["task"],),
                 )
+                store.append_event("lease.indeterminate", {"resource": r["resource"], "attempt": int(r["holder"])},
+                                   task_id=int(r["task"]), conn=conn)
                 held_unknown.append(int(r["task"]))
             else:
                 conn.execute("DELETE FROM lease WHERE resource = ? AND holder = ?", (r["resource"], r["holder"]))
                 conn.execute("UPDATE attempt SET ended = ?, error = 'orphaned_process' WHERE id = ?", (ts, r["holder"]))
                 conn.execute("UPDATE task SET state = 'unknown', reason = 'supervisor lost live process' WHERE id = ?", (r["task"],))
+                store.append_event("lease.orphaned", {"resource": r["resource"], "attempt": int(r["holder"])},
+                                   task_id=int(r["task"]), conn=conn)
                 released.append(int(r["holder"]))
     return {"held_unknown": held_unknown, "released": released}
 
 
 def wip_counts(store: Store) -> dict[str, int]:
-    """Return unread+reserved maker count, integration WIP, and oldest unread age."""
+    """Unread+reserved maker count (excludes read-only Q&A marked done)."""
     ts = now_ms()
     unread_row = store.query_one(
-        """SELECT COUNT(*) AS cnt, MIN(created) AS oldest
-           FROM task WHERE state IN ('ready', 'unverified')"""
+        "SELECT COUNT(*) AS cnt, MIN(created) AS oldest FROM task WHERE state IN ('ready', 'unverified')"
     )
     running_makers = store.query_one(
         """SELECT COUNT(*) AS cnt FROM task
-           WHERE state = 'running' AND json_extract(spec_json, '$.role') IS NOT 'review'
-             AND json_extract(spec_json, '$.role') IS NOT 'merge'"""
+           WHERE state = 'running'
+             AND COALESCE(json_extract(spec_json, '$.role'), 'maker') NOT IN ('review', 'merge', 'synth')"""
     )
     oldest = unread_row["oldest"] if unread_row and unread_row["oldest"] is not None else None
     unread = int(unread_row["cnt"] if unread_row else 0)
@@ -134,28 +172,42 @@ def wip_counts(store: Store) -> dict[str, int]:
 
 
 def effective_priority(base_priority: int, created_ms: int, *, now: int | None = None) -> int:
-    """Priority with waiting-time aging (+1 per 15 min) to prevent starvation."""
     ts = now_ms() if now is None else now
     wait_min = max(0, (ts - int(created_ms)) // 60000)
     return int(base_priority) + (wait_min // AGING_STEP_MIN)
 
 
 def pick_next_queued(store: Store, *, dispatch_index: int = 0) -> list[dict[str, Any]]:
-    """Order queued tasks with aging; every 4th slot favors oldest ordinary job (priority <= 0)."""
+    """Order eligible queued tasks (deps satisfied!) with aging & 4th-slot fairness."""
     ts = now_ms()
     rows = store.query("SELECT * FROM task WHERE state = 'queued' ORDER BY created ASC")
-    items = []
+    eligible: list[dict[str, Any]] = []
     for r in rows:
-        d = dict(r)
-        d["spec"] = json.loads(d.pop("spec_json"))
-        d["effective_priority"] = effective_priority(d["priority"], d["created"], now=ts)
-        items.append(d)
+        tid = int(r["id"])
+        deps = store.query(
+            "SELECT t.state FROM task_after a JOIN task t ON t.id = a.predecessor WHERE a.task = ?",
+            (tid,),
+        )
+        if any(d["state"] not in ("ready", "done", "unverified") for d in deps):
+            continue
+        spec = json.loads(r["spec_json"])
+        # Only allow 'unverified' predecessors for advisory synthesis/review tasks
+        if any(d["state"] == "unverified" for d in deps) and spec.get("role") not in ("synth", "review"):
+            continue
+        d_item = dict(r)
+        d_item["spec"] = spec
+        d_item["after"] = [
+            int(p["predecessor"]) for p in store.query("SELECT predecessor FROM task_after WHERE task = ?", (tid,))
+        ]
+        d_item["effective_priority"] = effective_priority(d_item["priority"], d_item["created"], now=ts)
+        eligible.append(d_item)
+
     if dispatch_index > 0 and dispatch_index % 4 == 3:
-        ordinary = [x for x in items if x["priority"] <= 0]
+        ordinary = [x for x in eligible if x["priority"] <= 0]
         if ordinary:
             ordinary.sort(key=lambda x: (x["created"], x["id"]))
-            rest = [x for x in items if x["id"] != ordinary[0]["id"]]
+            rest = [x for x in eligible if x["id"] != ordinary[0]["id"]]
             rest.sort(key=lambda x: (-x["effective_priority"], x["created"], x["id"]))
             return [ordinary[0], *rest]
-    items.sort(key=lambda x: (-x["effective_priority"], x["created"], x["id"]))
-    return items
+    eligible.sort(key=lambda x: (-x["effective_priority"], x["created"], x["id"]))
+    return eligible

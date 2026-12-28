@@ -84,18 +84,37 @@ def test_end_to_end_run_write_check_red_first(tmp_path: Path) -> None:
         assert stages["head_green"] == 0
 
 
-def test_unchecked_run_stays_unverified(tmp_path: Path) -> None:
+def test_unchecked_read_only_ends_done(tmp_path: Path) -> None:
     register_adapter(_MockFixAdapter())
     repo = tmp_path / "repo"
     state = tmp_path / "state"
     _make_buggy_repo(repo)
     with Store(state / "summon.db") as st:
-        st.upsert_account("m1", "mock-fixer", "default", auth="authenticated")
+        st.upsert_account("m1", "mock-fixer", "default:mock-fixer", auth="authenticated")
         tid = st.add_task({"prompt": "look around", "cwd": str(repo), "write": False, "cli": "mock-fixer"})
         res = execute_task(st, tid, state, repo_cwd=repo)
         assert res["ok"] is True
-        assert res["state"] == "unverified"
+        assert res["state"] == "done"
         assert res["gate_passed"] is None
+
+
+def test_red_first_fails_when_base_already_passes(tmp_path: Path) -> None:
+    register_adapter(_MockFixAdapter())
+    repo = tmp_path / "repo"
+    state = tmp_path / "state"
+    _make_buggy_repo(repo)
+    # Replace test with one that already passes on buggy base
+    (repo / "test_calc.py").write_text("def test_noop(): assert True\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "noop test"], cwd=repo, check=True, capture_output=True)
+    with Store(state / "summon.db") as st:
+        st.upsert_account("m1", "mock-fixer", "default:mock-fixer", auth="authenticated")
+        tid = st.add_task({
+            "prompt": "fix", "cwd": str(repo), "write": True, "red_first": True,
+            "check": [sys.executable, "-m", "pytest", "-q", "test_calc.py"], "cli": "mock-fixer",
+        })
+        res = execute_task(st, tid, state, repo_cwd=repo)
+        assert res["ok"] is False and res["state"] == "failed" and "red_first" in res["summary"]
 
 
 def test_crashed_running_attempt_reconciles_to_unknown(tmp_path: Path) -> None:

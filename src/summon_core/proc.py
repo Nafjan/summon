@@ -1,8 +1,10 @@
-"""Portable process-tree containment, hidden Windows spawns, and PID birth tokens."""
+"""Portable process-tree containment, handle-isolated Windows spawns, and birth tokens."""
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -15,6 +17,8 @@ _JOB_AVAILABLE = False
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200
 _JobObjectExtendedLimitInformation = 9
+_STILL_ACTIVE = 259
+_CMD_META_RE = re.compile(r'["%^&|<>!]')
 
 if _NT:  # pragma: no cover - platform-gated Windows kernel32 bindings
     try:
@@ -70,6 +74,8 @@ if _NT:  # pragma: no cover - platform-gated Windows kernel32 bindings
         _k32.CloseHandle.argtypes = [wintypes.HANDLE]
         _k32.OpenProcess.restype = wintypes.HANDLE
         _k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        _k32.GetExitCodeProcess.restype = wintypes.BOOL
+        _k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
         _k32.GetProcessTimes.restype = wintypes.BOOL
         _k32.GetProcessTimes.argtypes = [
             wintypes.HANDLE,
@@ -84,31 +90,34 @@ if _NT:  # pragma: no cover - platform-gated Windows kernel32 bindings
 
 _BOOTSTRAP_PY = (
     "import json,msvcrt,os,subprocess,sys;"
-    "h=int(sys.argv[1]);"
-    "fd=msvcrt.open_osfhandle(h,os.O_RDONLY);"
+    "fd=msvcrt.open_osfhandle(int(sys.argv[1]),os.O_RDONLY);"
     "go=os.read(fd,1);"
     "os.close(fd);"
     "sys.exit(125) if go!=b'G' else None;"
     "argv=json.loads(sys.argv[2]);"
-    "r=subprocess.run(argv,stdin=sys.stdin,stdout=sys.stdout,stderr=sys.stderr,close_fds=True);"
+    "si=subprocess.STARTUPINFO();"
+    "si.dwFlags|=subprocess.STARTF_USESHOWWINDOW;si.wShowWindow=0;"
+    "r=subprocess.run(argv,stdin=sys.stdin,stdout=sys.stdout,stderr=sys.stderr,"
+    "close_fds=True,creationflags=0x08000000,startupinfo=si);"
     "sys.exit(r.returncode)"
 )
 
 
-def _hidden_startupinfo():
+def _hidden_startupinfo(*, handle_list: list[int] | None = None):
     if not _NT:
         return None
     info = subprocess.STARTUPINFO()
     info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     info.wShowWindow = subprocess.SW_HIDE
+    if handle_list:
+        info.lpAttributeList = {"handle_list": handle_list}
     return info
 
 
-def popen_flags(*, detached: bool = False) -> dict:
-    """Single platform spawn-flag definition (no flashing Windows consoles)."""
+def popen_flags(*, detached: bool = False, handle_list: list[int] | None = None) -> dict:
     if not _NT:
         return {"start_new_session": True}
-    out: dict = {"startupinfo": _hidden_startupinfo()}
+    out: dict = {"startupinfo": _hidden_startupinfo(handle_list=handle_list)}
     if detached:
         out["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
     else:
@@ -122,12 +131,28 @@ def run_flags() -> dict:
     return {"creationflags": subprocess.CREATE_NO_WINDOW, "startupinfo": _hidden_startupinfo()}
 
 
-def scrub_provider_env(env: Mapping[str, str]) -> dict[str, str]:
-    """Strip internal Summon control variables before launching any vendor CLI."""
-    return {
-        k: v for k, v in env.items()
-        if not k.startswith("SUMMON_")
-    }
+def check_cmd_shim_safety(argv: list[str]) -> None:
+    """Block cmd.exe metacharacter injection when targeting .cmd/.bat shims on Windows."""
+    if not _NT or not argv:
+        return
+    exe = argv[0].lower()
+    if exe.endswith((".cmd", ".bat")):
+        for arg in argv[1:]:
+            if _CMD_META_RE.search(str(arg)):
+                raise ValueError(f"unsafe cmd.exe metacharacter in argument for {argv[0]!r}")
+
+
+def apply_env_overrides(base: Mapping[str, str], overrides: Mapping[str, str | None]) -> dict[str, str]:
+    """Strip SUMMON_* control vars; apply overrides where None means explicit unset."""
+    env = {k: v for k, v in base.items() if not k.startswith("SUMMON_")}
+    for k, v in overrides.items():
+        if k.startswith("SUMMON_"):
+            continue
+        if v is None:
+            env.pop(k, None)
+        else:
+            env[k] = str(v)
+    return env
 
 
 def _create_job(memory_limit_mb: int | None) -> tuple[int | None, bool]:
@@ -157,6 +182,8 @@ def _create_job(memory_limit_mb: int | None) -> tuple[int | None, bool]:
 class ContainedProcess:
     proc: subprocess.Popen[bytes]
     job_handle: int | None = None
+    pgid: int | None = None
+    contained: bool = False
     hard_cap: bool = False
     birth: str | None = None
 
@@ -169,58 +196,79 @@ def spawn_contained(
     argv: list[str],
     *,
     cwd: str | None = None,
-    env: Mapping[str, str] | None = None,
+    env: Mapping[str, str | None] | None = None,
     stdin_pipe: bool = True,
     memory_limit_mb: int | None = None,
     require_containment: bool = False,
 ) -> ContainedProcess:
-    """Spawn a child tree inside a kill-on-close Job Object (Win) or session (POSIX).
-
-    On Windows, a tiny Python bootstrap waits for a single 'G' byte over a control pipe
-    so the Job Object is assigned BEFORE the vendor executable is ever spawned,
-    eliminating the post-spawn grandchild escape race.
-    """
-    import json
-
-    clean_env = scrub_provider_env(env) if env is not None else scrub_provider_env(os.environ)
-    kwargs = popen_flags(detached=False)
+    """Spawn a child tree inside a kill-on-close Job Object (Win) or session (POSIX)."""
+    check_cmd_shim_safety(argv)
+    clean_env = (
+        apply_env_overrides(os.environ, env) if env is not None
+        else apply_env_overrides(os.environ, {})
+    )
     stdin_arg = subprocess.PIPE if stdin_pipe else subprocess.DEVNULL
 
     if _NT and _JOB_AVAILABLE:
         import msvcrt
 
         r_fd, w_fd = os.pipe()
-        r_handle = msvcrt.get_osfhandle(r_fd)
-        os.set_handle_inheritable(r_handle, True)
-        boot_argv = [sys.executable, "-c", _BOOTSTRAP_PY, str(r_handle), json.dumps(argv)]
-        proc = subprocess.Popen(
-            boot_argv,
-            cwd=cwd,
-            env=clean_env,
-            stdin=stdin_arg,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            close_fds=False,
-            **kwargs,
-        )
-        os.close(r_fd)
-        job_handle, hard_cap = _create_job(memory_limit_mb)
-        assigned = False
-        if job_handle is not None:
-            assigned = bool(_k32.AssignProcessToJobObject(job_handle, ctypes.c_void_p(int(proc._handle))))
-            if not assigned:
-                _k32.CloseHandle(job_handle)
-                job_handle = None
-                hard_cap = False
-        if require_containment and not assigned:
+        r_closed = False
+        w_closed = False
+        proc = None
+        job_handle = None
+        try:
+            r_handle = msvcrt.get_osfhandle(r_fd)
+            os.set_handle_inheritable(r_handle, True)
+            boot_argv = [sys.executable, "-c", _BOOTSTRAP_PY, str(r_handle), json.dumps(argv)]
+            kwargs = popen_flags(detached=False, handle_list=[int(r_handle)])
+            proc = subprocess.Popen(
+                boot_argv,
+                cwd=cwd,
+                env=clean_env,
+                stdin=stdin_arg,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                close_fds=True,
+                **kwargs,
+            )
+            os.close(r_fd)
+            r_closed = True
+            job_handle, hard_cap = _create_job(memory_limit_mb)
+            assigned = False
+            if job_handle is not None:
+                assigned = bool(_k32.AssignProcessToJobObject(job_handle, ctypes.c_void_p(int(proc._handle))))
+                if not assigned:
+                    _k32.CloseHandle(job_handle)
+                    job_handle = None
+                    hard_cap = False
+            if require_containment and not assigned:
+                os.close(w_fd)
+                w_closed = True
+                proc.kill()
+                proc.wait(timeout=5)
+                raise RuntimeError("mandatory Windows Job Object containment failed")
+            os.write(w_fd, b"G")
             os.close(w_fd)
-            proc.kill()
-            proc.wait(timeout=5)
-            raise RuntimeError("mandatory Windows Job Object containment failed")
-        os.write(w_fd, b"G")
-        os.close(w_fd)
-        return ContainedProcess(proc=proc, job_handle=job_handle, hard_cap=hard_cap,
-                                birth=process_birth_token(proc.pid))
+            w_closed = True
+            return ContainedProcess(
+                proc=proc, job_handle=job_handle, contained=assigned,
+                hard_cap=hard_cap, birth=process_birth_token(proc.pid),
+            )
+        except BaseException:
+            if not r_closed:
+                os.close(r_fd)
+            if not w_closed:
+                os.close(w_fd)
+            if job_handle is not None:
+                _k32.CloseHandle(job_handle)
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+            raise
 
     proc = subprocess.Popen(
         argv,
@@ -229,48 +277,53 @@ def spawn_contained(
         stdin=stdin_arg,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        **kwargs,
+        **popen_flags(detached=False),
     )
-    return ContainedProcess(proc=proc, job_handle=None, hard_cap=False,
-                            birth=process_birth_token(proc.pid))
+    return ContainedProcess(
+        proc=proc, job_handle=None, pgid=proc.pid if not _NT else None,
+        contained=not _NT, hard_cap=False, birth=process_birth_token(proc.pid),
+    )
 
 
 def stop_tree(cp: ContainedProcess, *, grace_s: float = 2.0) -> bool:
-    """Terminate the entire process tree regardless of whether the leader already exited."""
-    if _NT and cp.job_handle:
-        handle = cp.job_handle
-        cp.job_handle = None
-        terminated = False
-        try:
-            terminated = bool(_k32.TerminateJobObject(handle, 1))
-        finally:
-            closed = bool(_k32.CloseHandle(handle))
+    """Terminate entire process tree whether or not the leader already exited."""
+    if _NT:
+        if cp.job_handle:
+            handle = cp.job_handle
+            cp.job_handle = None
+            terminated = False
+            try:
+                terminated = bool(_k32.TerminateJobObject(handle, 1))
+            finally:
+                _k32.CloseHandle(handle)
+            try:
+                cp.proc.wait(timeout=max(0.5, grace_s))
+            except subprocess.TimeoutExpired:
+                pass
+            return terminated
+        # Uncontained fallback: taskkill /F /T on leader PID
+        if cp.proc.poll() is None:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(cp.proc.pid)],
+                           capture_output=True, **run_flags())
         try:
             cp.proc.wait(timeout=max(0.5, grace_s))
         except subprocess.TimeoutExpired:
-            pass
-        return terminated or closed
+            return False
+        return True
 
-    if not _NT:
-        try:
-            pgid = os.getpgid(cp.proc.pid)
-        except OSError:
-            pgid = None
-        if pgid is not None:
-            try:
-                os.killpg(pgid, signal.SIGTERM)
-            except OSError:
-                pass
-            deadline = time.monotonic() + max(0.2, grace_s)
-            while time.monotonic() < deadline and cp.proc.poll() is None:
-                time.sleep(0.05)
-            if cp.proc.poll() is None:
-                try:
-                    os.killpg(pgid, signal.SIGKILL)
-                except OSError:
-                    pass
-    if cp.proc.poll() is None:
-        cp.proc.kill()
+    pgid = cp.pgid or cp.proc.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        pass
+    deadline = time.monotonic() + max(0.2, grace_s)
+    while time.monotonic() < deadline and cp.proc.poll() is None:
+        time.sleep(0.05)
+    # Always send SIGKILL to process group to reap any detached grandchildren
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass
     try:
         cp.proc.wait(timeout=max(0.5, grace_s))
     except subprocess.TimeoutExpired:
@@ -289,14 +342,17 @@ def close_job(cp: ContainedProcess) -> None:
 
 
 def process_birth_token(pid: int) -> str | None:
-    """Return a platform-specific PID start-time identity token (never raises)."""
+    """Return OS birth identity for a LIVING process, or None if exited/absent."""
     if pid <= 0:
         return None
     if _NT and _JOB_AVAILABLE:
-        handle = _k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        handle = _k32.OpenProcess(0x1000, False, int(pid))
         if not handle:
             return None
         try:
+            code = wintypes.DWORD(0)
+            if not _k32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != _STILL_ACTIVE:
+                return None
             c, e, k, u = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
             if not _k32.GetProcessTimes(handle, ctypes.byref(c), ctypes.byref(e), ctypes.byref(k), ctypes.byref(u)):
                 return None
@@ -308,11 +364,16 @@ def process_birth_token(pid: int) -> str | None:
         try:
             txt = open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace").read()
             tail = txt.rsplit(")", 1)[1].split()
-            start_ticks = tail[19]
-            return f"linux:{pid}:{start_ticks}"
+            if tail[0] == "Z":  # zombie
+                return None
+            return f"linux:{pid}:{tail[19]}"
         except Exception:
             return None
-    return f"pid:{pid}"
+    try:
+        os.kill(int(pid), 0)
+    except OSError:
+        return None
+    return f"posix:{pid}"
 
 
 def is_process_alive(pid: int | None, birth: str | None) -> bool:

@@ -1,9 +1,13 @@
-"""Shared adapter protocol, dataclasses, and canonical served-vendor mapping."""
+"""Shared adapter protocol, dataclasses, selector validation, and canonical vendor map."""
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
+
+SELECTOR_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
 
 
 @dataclass
@@ -21,7 +25,7 @@ class TurnRequest:
 @dataclass
 class TurnCommand:
     argv: list[str]
-    env: dict[str, str] = field(default_factory=dict)
+    env: dict[str, str | None] = field(default_factory=dict)
     stdin_text: str | None = None
 
 
@@ -64,32 +68,53 @@ class QuotaWindow:
         }
 
 
+def validate_selector(value: str | None, label: str = "model") -> str | None:
+    """Validate model/effort tokens strictly to prevent .CMD shell metacharacter injection."""
+    if value is None or value == "":
+        return None
+    s = str(value).strip()
+    if not SELECTOR_RE.fullmatch(s):
+        raise ValueError(f"invalid {label} selector {value!r}")
+    return s
+
+
+def parse_iso_ms(raw: str | None) -> int | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return int(dt.timestamp() * 1000)
+    except ValueError:
+        return None
+
+
 def canonical_vendor(model_id: str | None) -> str | None:
-    """Map a model ID (even behind a router/proxy prefix) to its true model vendor."""
+    """Map known model families to their true vendor (returns None when unknown)."""
     if not model_id:
         return None
-    raw = model_id.strip().lower()
-    if not raw:
+    leaf = model_id.strip().lower().rsplit("/", 1)[-1]
+    if not leaf:
         return None
-    # Strip routing prefixes like "openrouter/anthropic/claude-..." or "coding-plan/deepseek-..."
-    leaf = raw.rsplit("/", 1)[-1]
-    if any(k in leaf for k in ("claude", "opus", "sonnet", "haiku", "fable")):
+    tokens = set(re.split(r"[^a-z0-9]+", leaf))
+    if tokens & {"claude", "opus", "sonnet", "haiku", "fable"}:
         return "anthropic"
-    if any(k in leaf for k in ("gpt", "codex", "astra", "sol", "luna", "terra")) or leaf.startswith(("o1", "o3", "o4")):
+    if (tokens & {"gpt", "codex", "astra", "luna", "terra", "chatgpt", "o1", "o3", "o4"}) or re.search(r"(^|-)sol($|-|\d)", leaf):
         return "openai"
-    if any(k in leaf for k in ("gemini", "helium", "neon", "carbon", "hydrogen", "argon")):
+    if (tokens & {"gemini", "helium", "carbon", "hydrogen", "argon"}) or re.search(r"(^|-)neon($|-|\d)", leaf):
         return "google"
-    if "deepseek" in leaf:
+    if "deepseek" in tokens:
         return "deepseek"
-    if "glm" in leaf or "chatglm" in leaf:
+    if tokens & {"glm", "chatglm"}:
         return "zhipu"
-    if "kimi" in leaf or "moonshot" in leaf:
+    if tokens & {"kimi", "moonshot"}:
         return "moonshot"
-    if "qwen" in leaf:
+    if "qwen" in tokens or re.search(r"(^|[^a-z])qwen\d", leaf):
         return "alibaba"
-    if "llama" in leaf:
+    if "llama" in tokens or re.search(r"(^|[^a-z])llama\d", leaf):
         return "meta"
-    return raw.split("/", 1)[0] if "/" in raw else None
+    if "mistral" in tokens or "mixtral" in tokens:
+        return "mistral"
+    return None
 
 
 def truncate_summary(text: str, limit: int = 300) -> str:

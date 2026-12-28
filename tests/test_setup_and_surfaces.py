@@ -10,7 +10,8 @@ import pytest
 
 from summon_core.contract import compact
 from summon_setup.accounts import add_account
-from summon_setup.detect import discover_environment, install_preview
+from summon_setup.detect import discover_environment
+from summon_setup.installer import build_install_plan
 from summon_surfaces.guide import get_guide
 from summon_surfaces.mcp_server import TOOLS, handle_rpc
 from summon_surfaces.status_ro import build_server
@@ -20,9 +21,9 @@ def test_zero_cost_setup_and_install_preview() -> None:
     rep = discover_environment(probe_quota=False)
     assert rep["zero_cost"] is True
     assert "sqlite" in rep and "clis" in rep
-    prev = install_preview("codex")
-    assert prev["ok"] is True and prev["dry_run"] is True
-    assert "curl" not in prev["command"].lower()
+    prev = build_install_plan("codex")
+    assert prev["ok"] is True and "argv" in prev
+    assert "curl" not in prev["command_display"].lower()
 
 
 def test_multi_account_overlap_and_in_tree_rejected(tmp_path: Path) -> None:

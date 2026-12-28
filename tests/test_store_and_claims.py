@@ -41,7 +41,7 @@ def test_claim_auto_invalidates_on_evidence_edit_or_head_advance(tmp_path: Path)
         tid = st.add_task({"prompt": "fix"})
         with st.tx() as conn:
             aid = int(conn.execute(
-                "INSERT INTO attempt(task, account, head, started) VALUES (?, 'c1', 'aaa111', 1)",
+                "INSERT INTO attempt(task, account, head, started, ended) VALUES (?, 'c1', 'aaa111', 1, 2)",
                 (tid,),
             ).lastrowid)
             rid = int(conn.execute(

@@ -17,12 +17,12 @@ from summon_adapters.base import (
     TurnRequest,
     canonical_vendor,
     truncate_summary,
+    validate_selector,
 )
 from summon_core.proc import run_flags
 
 
-def _permission_json(permission: str, cwd: str) -> str:
-    """Build deny-by-default OPENCODE_PERMISSION JSON matching permission tier."""
+def _permission_json(permission: str) -> str:
     if permission == "read-only":
         policy = {"*": "deny", "read": "allow", "glob": "allow", "grep": "allow", "list": "allow"}
     elif permission == "write":
@@ -43,17 +43,18 @@ class OpenCodeAdapter:
 
     def build_command(self, req: TurnRequest) -> TurnCommand:
         exe = shutil.which("opencode") or "opencode"
+        model = validate_selector(req.model, "model")
+        effort = validate_selector(req.effort, "effort")
         argv = [exe, "run", "--format", "json", "--pure", "--dir", req.cwd]
-        if req.model:
-            argv.extend(["--model", req.model])
-        if req.effort:
-            argv.extend(["--variant", req.effort])
+        if model:
+            argv.extend(["--model", model])
+        if effort:
+            argv.extend(["--variant", effort])
         if req.permission in ("write", "full"):
             argv.append("--auto")
 
-        # Hardened child env: untrusted repo configs/plugins/skills cannot hijack execution
-        env: dict[str, str] = {
-            "OPENCODE_PERMISSION": _permission_json(req.permission, req.cwd),
+        env: dict[str, str | None] = {
+            "OPENCODE_PERMISSION": _permission_json(req.permission),
             "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
             "OPENCODE_PURE": "1",
             "OPENCODE_DISABLE_EXTERNAL_SKILLS": "1",
@@ -84,8 +85,7 @@ class OpenCodeAdapter:
             if not isinstance(ev, dict):
                 continue
             part = ev.get("part") if isinstance(ev.get("part"), dict) else ev
-            ptype = part.get("type")
-            if ptype == "text" and isinstance(part.get("text"), str):
+            if part.get("type") == "text" and isinstance(part.get("text"), str):
                 text_parts.append(part["text"])
             for key in ("model", "modelID"):
                 val = part.get(key) or ev.get(key)
@@ -107,16 +107,10 @@ class OpenCodeAdapter:
                 err_kind = "rate_limited"
             else:
                 err_kind = "provider_error"
-
         return ParsedTurn(
-            ok=not is_err,
-            text=full_text,
-            summary=truncate_summary(full_text),
-            served_model=served_model,
-            served_vendor=canonical_vendor(served_model),
-            proof=proof,
-            error_kind=err_kind,
-            usage=usage,
+            ok=not is_err, text=full_text, summary=truncate_summary(full_text),
+            served_model=served_model, served_vendor=canonical_vendor(served_model),
+            proof=proof, error_kind=err_kind, usage=usage,
         )
 
     def probe_auth(self, account_home: str | None = None) -> AuthStatus:
@@ -131,16 +125,15 @@ class OpenCodeAdapter:
             env["XDG_STATE_HOME"] = str(base / "state")
         try:
             p = subprocess.run(
-                [exe, "auth", "list"],
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=10, env=env, **run_flags(),
+                [exe, "auth", "list", "--pure"], capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=10, env=env, **run_flags(),
             )
-            if p.returncode == 0 and p.stdout.strip():
-                return AuthStatus("authenticated", "opencode auth configured")
-            return AuthStatus("unknown", "no confirmed opencode auth")
+            low = p.stdout.lower()
+            if p.returncode == 0 and ("credential" in low and "0 credential" not in low):
+                return AuthStatus("authenticated", "opencode credentials configured")
+            return AuthStatus("unknown", "no confirmed opencode credentials")
         except Exception:
             return AuthStatus("unknown", "opencode auth probe failed")
 
     def probe_quota(self, account_home: str | None = None) -> list[QuotaWindow]:
-        # OpenCode wraps arbitrary upstream providers; quota depends on upstream.
         return []

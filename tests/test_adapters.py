@@ -39,7 +39,7 @@ def test_codex_dual_window_and_inferred_honesty() -> None:
     ad = get_adapter("codex")
     cmd = ad.build_command(TurnRequest(prompt="hello", cwd=".", permission="read-only", account_home="C:/x1"))
     assert cmd.argv[-1] == "-" and cmd.stdin_text == "hello"
-    assert cmd.env["OPENAI_API_KEY"] == ""
+    assert cmd.env["OPENAI_API_KEY"] is None
 
     # No model field in JSONL -> proof stays absent (never fabricated!)
     jsonl = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}})

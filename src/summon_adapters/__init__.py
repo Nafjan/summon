@@ -1,7 +1,8 @@
-"""Open pluggable adapter registry (4 built-ins + importlib.metadata entry points)."""
+"""Open pluggable adapter registry (6 built-ins + importlib.metadata entry points)."""
 
 from __future__ import annotations
 
+import threading
 from importlib import metadata
 from typing import Callable
 
@@ -10,24 +11,27 @@ from summon_adapters.base import Adapter
 ENTRY_POINT_GROUP = "summon.adapters"
 
 _REGISTRY: dict[str, Adapter] = {}
+_INIT_LOCK = threading.Lock()
 _INITIALIZED = False
 
 
 def register_adapter(adapter: Adapter) -> None:
-    """Register a custom or third-party adapter at runtime."""
     name = adapter.name.strip().lower()
     if not name:
         raise ValueError("adapter name must be non-empty")
-    _REGISTRY[name] = adapter
+    with _INIT_LOCK:
+        _REGISTRY[name] = adapter
 
 
 def _load_builtins() -> None:
     from summon_adapters.agy import AgyAdapter
     from summon_adapters.claude import ClaudeAdapter
     from summon_adapters.codex import CodexAdapter
+    from summon_adapters.kimi import KimiAdapter
+    from summon_adapters.openai_compat import OpenAICompatAdapter
     from summon_adapters.opencode import OpenCodeAdapter
 
-    for cls in (ClaudeAdapter, CodexAdapter, AgyAdapter, OpenCodeAdapter):
+    for cls in (ClaudeAdapter, CodexAdapter, AgyAdapter, OpenCodeAdapter, KimiAdapter, OpenAICompatAdapter):
         inst = cls()
         _REGISTRY.setdefault(inst.name, inst)
 
@@ -44,9 +48,8 @@ def _load_entry_points() -> None:
             factory: Callable[[], Adapter] = ep.load()
             inst = factory() if callable(factory) else factory
             if isinstance(inst, Adapter):
-                register_adapter(inst)
+                _REGISTRY[inst.name.strip().lower()] = inst
         except Exception:
-            # Never break core startup because an optional third-party adapter failed
             continue
 
 
@@ -54,9 +57,12 @@ def ensure_loaded() -> None:
     global _INITIALIZED
     if _INITIALIZED:
         return
-    _INITIALIZED = True
-    _load_builtins()
-    _load_entry_points()
+    with _INIT_LOCK:
+        if _INITIALIZED:
+            return
+        _load_builtins()
+        _load_entry_points()
+        _INITIALIZED = True
 
 
 def get_adapter(name: str) -> Adapter:
@@ -81,10 +87,4 @@ def list_adapters() -> list[dict[str, object]]:
     ]
 
 
-__all__ = [
-    "Adapter",
-    "ENTRY_POINT_GROUP",
-    "register_adapter",
-    "get_adapter",
-    "list_adapters",
-]
+__all__ = ["Adapter", "ENTRY_POINT_GROUP", "register_adapter", "get_adapter", "list_adapters"]

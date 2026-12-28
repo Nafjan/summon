@@ -1,4 +1,4 @@
-"""CI ratchet gates: ring LOC caps, AST import boundaries, context footprint, schema parity."""
+"""CI ratchet gates: ring LOC caps, full import boundaries, context budget, schema parity."""
 
 from __future__ import annotations
 
@@ -20,6 +20,8 @@ ADAPTER_FILE_CAP = 250
 SKILL_MAX_LINES = 40
 SKILL_MAX_BYTES = 2000
 GUIDE_MAX_LINES = 55
+GUIDE_MAX_BYTES = 2000
+MCP_RESPONSE_MAX_BYTES = 2500
 
 
 def count_lines(path: Path) -> int:
@@ -32,8 +34,12 @@ def _imports_in_file(path: Path) -> list[str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             mods.extend(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            mods.append(node.module)
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if base:
+                mods.append(base)
+            for alias in node.names:
+                mods.append(f"{base}.{alias.name}" if base else alias.name)
     return mods
 
 
@@ -41,13 +47,11 @@ def run_gates() -> tuple[bool, list[str], dict[str, int]]:
     errors: list[str] = []
     ring_loc: dict[str, int] = {}
 
-    # 1. Zero test_*.py inside src/ or skills/
     for scan_dir in (ROOT / "src", ROOT / "skills"):
         if scan_dir.exists():
             for tf in scan_dir.rglob("test_*.py"):
                 errors.append(f"forbidden test file inside {scan_dir.name}/: {tf.relative_to(ROOT)}")
 
-    # 2. Physical LOC caps per ring & per adapter
     total = 0
     for ring, cap in RING_CAPS.items():
         rdir = ROOT / "src" / ring
@@ -66,7 +70,7 @@ def run_gates() -> tuple[bool, list[str], dict[str, int]]:
     if total > TOTAL_CAP:
         errors.append(f"total production LOC {total} > cap {TOTAL_CAP}")
 
-    # 3. AST import boundaries
+    # Strengthened AST import boundaries (handles `from pkg import mod` too!)
     for py in (ROOT / "src" / "summon_core").rglob("*.py"):
         for mod in _imports_in_file(py):
             if mod.startswith(("summon_setup", "summon_surfaces")):
@@ -82,15 +86,18 @@ def run_gates() -> tuple[bool, list[str], dict[str, int]]:
             if mod.startswith("summon_adapters"):
                 errors.append(f"boundary violation: {py.relative_to(ROOT)} imports {mod}")
 
-    # 4. Strictly read-only status_ro.py (no mutating HTTP method handlers)
+    # status_ro.py must be strictly read-only (no mutating handlers, opens read_only=True)
     status_ro = ROOT / "src" / "summon_surfaces" / "status_ro.py"
     if status_ro.exists():
-        tree = ast.parse(status_ro.read_text(encoding="utf-8"))
+        src_ro = status_ro.read_text(encoding="utf-8")
+        tree = ast.parse(src_ro)
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef) and node.name in ("do_POST", "do_PUT", "do_DELETE", "do_PATCH"):
                 errors.append(f"status_ro.py defines mutating handler {node.name}")
+        if "read_only=True" not in src_ro:
+            errors.append("status_ro.py must open store with read_only=True")
 
-    # 5. Context-window efficiency gates
+    # Context-window footprint gates
     skill_md = ROOT / "skills" / "summon" / "SKILL.md"
     if not skill_md.exists():
         errors.append("missing skills/summon/SKILL.md")
@@ -104,14 +111,17 @@ def run_gates() -> tuple[bool, list[str], dict[str, int]]:
 
     for g in (ROOT / "skills" / "summon" / "guides").glob("*.md"):
         gl = count_lines(g)
+        gb = len(g.read_bytes())
         if gl > GUIDE_MAX_LINES:
             errors.append(f"guide {g.name} has {gl} lines > {GUIDE_MAX_LINES}")
+        if gb > GUIDE_MAX_BYTES:
+            errors.append(f"guide {g.name} has {gb} bytes > {GUIDE_MAX_BYTES}")
 
-    # 6. Single-schema parity check (CLI + MCP vs contract/v2.schema.json)
+    # Single-schema parity check (CLI + MCP tools/list full serialized response!)
     schema = json.loads((ROOT / "contract" / "v2.schema.json").read_text(encoding="utf-8"))
     sys.path.insert(0, str(ROOT / "src"))
     from summon_surfaces.cli import build_parser
-    from summon_surfaces.mcp_server import TOOLS
+    from summon_surfaces.mcp_server import handle_rpc
 
     parser = build_parser()
     sub_actions = [a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict)]
@@ -120,14 +130,15 @@ def run_gates() -> tuple[bool, list[str], dict[str, int]]:
     if cli_cmds != expected_cmds:
         errors.append(f"CLI mismatch: got {sorted(cli_cmds)} vs expected {sorted(expected_cmds)}")
 
-    mcp_names = [t["name"] for t in TOOLS]
+    resp = handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    mcp_names = [t["name"] for t in resp["result"]["tools"]]
     if set(mcp_names) != set(schema["mcp_tools"]):
         errors.append(f"MCP mismatch: got {mcp_names} vs expected {schema['mcp_tools']}")
 
-    mcp_bytes = len(json.dumps(TOOLS).encode("utf-8"))
-    if mcp_bytes >= 2500:
-        errors.append(f"MCP tools/list payload is {mcp_bytes} bytes >= 2500 byte budget")
-    ring_loc["mcp_tools_bytes"] = mcp_bytes
+    mcp_bytes = len(json.dumps(resp, separators=(",", ":")).encode("utf-8"))
+    if mcp_bytes >= MCP_RESPONSE_MAX_BYTES:
+        errors.append(f"MCP tools/list serialized response is {mcp_bytes} bytes >= {MCP_RESPONSE_MAX_BYTES}")
+    ring_loc["mcp_tools_list_bytes"] = mcp_bytes
 
     return (len(errors) == 0), errors, ring_loc
 

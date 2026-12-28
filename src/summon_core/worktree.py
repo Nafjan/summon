@@ -1,9 +1,11 @@
-"""Git worktree isolation, EOL hygiene, diff inspection, and safe GC."""
+"""Git worktree isolation, pre-checkout EOL hygiene, detached temp trees, and safe GC."""
 
 from __future__ import annotations
 
 import hashlib
+import shutil
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -39,22 +41,24 @@ def is_clean(cwd: Path) -> bool:
 
 
 def changed_files(cwd: Path, base_sha: str) -> list[str]:
-    out = _git(["diff", "--name-only", f"{base_sha}..HEAD"], cwd).stdout.splitlines()
-    return sorted(line.strip() for line in out if line.strip())
+    out = _git(["diff", "-z", "--name-only", f"{base_sha}..HEAD"], cwd).stdout
+    return sorted(p for p in out.split("\0") if p)
 
 
 def _short_id(label: str) -> str:
-    digest = hashlib.sha256(label.encode("utf-8")).hexdigest()[:8]
+    digest = hashlib.sha256(f"{label}:{uuid.uuid4().hex[:8]}".encode("utf-8")).hexdigest()[:8]
     safe = "".join(ch for ch in label if ch.isalnum() or ch in "-_")[:12] or "lane"
     return f"{safe}-{digest}"
 
 
 def _detect_case_collisions(repo_root: Path, base_sha: str) -> list[str]:
-    files = _git(["ls-tree", "-r", "--name-only", base_sha], repo_root).stdout.splitlines()
+    raw = _git(["ls-tree", "-r", "-z", "--name-only", base_sha], repo_root).stdout
     seen: dict[str, str] = {}
     hits: list[str] = []
-    for f in files:
-        key = f.lower()
+    for f in raw.split("\0"):
+        if not f:
+            continue
+        key = f.casefold()
         if key in seen and seen[key] != f:
             hits.append(f"{seen[key]} <> {f}")
         seen[key] = f
@@ -67,12 +71,9 @@ def create_worktree(
     label: str,
     *,
     base_ref: str = "HEAD",
-) -> tuple[Path, str, str]:
-    """Create an isolated writer worktree under <state_root>/w/<short-id>.
-
-    Returns (worktree_path, branch_name, base_sha). Sets core.autocrlf=false
-    only inside the worktree's checkout config.
-    """
+    detached: bool = False,
+) -> tuple[Path, str | None, str]:
+    """Create isolated worktree under <state_root>/w/<short-id> with pre-checkout EOL hygiene."""
     root = git_root(repo_cwd)
     base_sha = _git(["rev-parse", base_ref], root).stdout.strip()
     collisions = _detect_case_collisions(root, base_sha)
@@ -85,14 +86,28 @@ def create_worktree(
     wt_path = (wt_base / short).resolve()
     if wt_base not in wt_path.parents:
         raise ValueError(f"worktree path escapes root: {wt_path}")
+
+    if detached:
+        _git(["-c", "core.autocrlf=false", "worktree", "add", "--detach", str(wt_path), base_sha], root)
+        return wt_path, None, base_sha
     branch = f"summon/{short}"
-    _git(["worktree", "add", "-b", branch, str(wt_path), base_sha], root)
-    _git(["config", "--worktree", "core.autocrlf", "false"], wt_path, check=False)
+    _git(["-c", "core.autocrlf=false", "worktree", "add", "-b", branch, str(wt_path), base_sha], root)
     return wt_path, branch, base_sha
 
 
+def remove_worktree(repo_cwd: Path, wt_path: Path, *, force: bool = False) -> None:
+    """Safely remove a temporary/detached worktree and prune metadata."""
+    args = ["worktree", "remove"]
+    if force:
+        args.append("--force")
+    args.append(str(wt_path))
+    _git(args, repo_cwd, check=False)
+    if force and wt_path.exists():
+        shutil.rmtree(wt_path, ignore_errors=True)
+    _git(["worktree", "prune"], repo_cwd, check=False)
+
+
 def commit_all(wt_path: Path, message: str) -> str:
-    """Commit tracked/untracked changes inside a writer worktree; return HEAD SHA."""
     if not is_clean(wt_path):
         _git(["add", "-A"], wt_path)
         _git(["commit", "-m", message, "--no-verify"], wt_path)
@@ -123,10 +138,13 @@ def gc_worktrees(
     *,
     dry_run: bool = False,
 ) -> dict[str, list[str]]:
-    """Remove only clean, unleased, finished worktrees created under <state_root>/w/."""
+    """Remove only clean, unleased worktrees not owned by active/queued/unknown tasks."""
     wt_base = (state_root.resolve() / "w").resolve()
-    active_resources = {
-        str(r["resource"]) for r in store.query("SELECT resource FROM lease")
+    active_resources = {str(r["resource"]) for r in store.query("SELECT resource FROM lease")}
+    live_heads = {
+        str(r["head"]) for r in store.query(
+            "SELECT head FROM task WHERE head IS NOT NULL AND state IN ('queued','running','held','unknown','ready')"
+        )
     }
     removed: list[str] = []
     skipped: list[str] = []
@@ -140,7 +158,7 @@ def gc_worktrees(
         if f"worktree:{p}" in active_resources or not p.exists():
             skipped.append(str(p))
             continue
-        if not is_clean(p):
+        if item.get("HEAD") in live_heads or not is_clean(p):
             skipped.append(str(p))
             continue
         if not dry_run:

@@ -6,7 +6,9 @@ import hashlib
 import json
 import os
 import sqlite3
+import threading
 import time
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -27,6 +29,7 @@ CREATE TABLE IF NOT EXISTS account(
   profile TEXT NOT NULL UNIQUE,
   slots INTEGER NOT NULL DEFAULT 2 CHECK(slots > 0),
   auth TEXT NOT NULL DEFAULT 'unknown',
+  auth_expires_ms INTEGER,
   quota_json TEXT NOT NULL DEFAULT '[]',
   policy_json TEXT NOT NULL DEFAULT '{}'
 );
@@ -71,6 +74,7 @@ CREATE TABLE IF NOT EXISTS attempt(
   resume_ref TEXT,
   pid INTEGER,
   birth TEXT,
+  supervisor TEXT,
   started INTEGER NOT NULL,
   ended INTEGER,
   error TEXT,
@@ -100,7 +104,8 @@ CREATE TABLE IF NOT EXISTS lease(
   resource TEXT PRIMARY KEY NOT NULL,
   holder INTEGER NOT NULL REFERENCES attempt(id),
   fence INTEGER NOT NULL,
-  expires INTEGER NOT NULL
+  expires INTEGER NOT NULL,
+  indeterminate INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_lease_expiry ON lease(expires);
@@ -129,7 +134,7 @@ CREATE TABLE IF NOT EXISTS claim(
 
 CREATE TABLE IF NOT EXISTS hold(
   id INTEGER PRIMARY KEY,
-  kind TEXT NOT NULL CHECK(kind IN ('quota_brake','safety_hold')),
+  kind TEXT NOT NULL CHECK(kind IN ('quota_brake','safety_hold','cooldown')),
   target TEXT NOT NULL,
   reason TEXT NOT NULL,
   until_ms INTEGER,
@@ -158,14 +163,18 @@ CREATE TRIGGER IF NOT EXISTS trg_event_no_delete BEFORE DELETE ON event
 
 CREATE VIEW IF NOT EXISTS claim_status AS
   SELECT c.id, c.receipt, c.sentence, c.scope_json, c.evidence_ref, c.evidence_sha256,
-         r.sha AS receipt_sha, r.exit_code, r.log_sha256, t.id AS task_id, t.head AS task_head,
+         r.sha AS receipt_sha, r.exit_code, r.log_sha256, r.stage AS receipt_stage,
+         t.id AS task_id, t.head AS task_head,
          COALESCE(
-           r.exit_code = 0
+           r.stage = 'head_green'
+           AND r.exit_code = 0
            AND r.sha = t.head
+           AND a.ended IS NOT NULL
+           AND a.error IS NULL
            AND a.head = t.head
            AND t.state IN ('ready', 'done')
            AND a.id = (SELECT max(id) FROM attempt WHERE task = t.id)
-           AND r.id = (SELECT max(id) FROM gate_receipt WHERE attempt = a.id AND stage = r.stage)
+           AND r.id = (SELECT max(id) FROM gate_receipt WHERE attempt = a.id AND stage = 'head_green')
            AND c.evidence_sha256 = summon_claim_digest(
                  c.evidence_ref, c.sentence, c.scope_json, r.id, r.log_sha256
                ),
@@ -229,7 +238,6 @@ def compute_claim_digest(
     log_sha256: str,
     allowed_roots: tuple[Path, ...],
 ) -> str | None:
-    """Re-read authorized evidence artifact and hash canonical claim binding."""
     try:
         target = Path(evidence_ref).resolve(strict=True)
     except OSError:
@@ -253,66 +261,67 @@ def compute_claim_digest(
 
 
 def atomic_write_text(path: Path, text: str, *, retries: int = 5) -> None:
-    """Write via temp file + fsync + bounded os.replace retry for Windows sharing locks."""
+    """Thread-safe atomic replace with bounded Windows sharing-violation retry."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tag = f"{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+    tmp = path.with_name(f".{path.name}.{tag}.tmp")
     data = text.encode("utf-8")
-    with tmp.open("wb") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-    delay = 0.02
-    last_err: Exception | None = None
-    for _ in range(max(1, retries)):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError as exc:
-            last_err = exc
-            time.sleep(delay)
-            delay = min(0.25, delay * 2)
     try:
-        tmp.unlink(missing_ok=True)
-    except OSError:
-        pass
-    if last_err is not None:
-        raise last_err
+        with tmp.open("wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        delay = 0.02
+        last_err: Exception | None = None
+        for _ in range(max(1, retries)):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(delay)
+                delay = min(0.25, delay * 2)
+        if last_err is not None:
+            raise last_err
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 class Store:
-    """Single-file SQLite WAL store backing all Summon v4 runtime primitives."""
+    """Single-file SQLite store backing all Summon v4 runtime primitives."""
 
     def __init__(
         self,
         db_path: Path | str,
         *,
         allowed_evidence_roots: tuple[Path | str, ...] = (),
+        read_only: bool = False,
     ) -> None:
-        if str(db_path) == ":memory:":
-            self.path = Path(":memory:")
-        else:
-            self.path = Path(db_path).expanduser().resolve()
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.read_only = read_only
         self.evidence_roots = tuple(Path(r) for r in allowed_evidence_roots)
         self.sqlite_version = sqlite3.sqlite_version
         self.wal_reset_safe = wal_reset_safe()
-        self._conn = sqlite3.connect(
-            ":memory:" if str(db_path) == ":memory:" else str(self.path),
-            timeout=5.0,
-            isolation_level=None,
-            check_same_thread=False,
-        )
+        if str(db_path) == ":memory:":
+            self.path = Path(":memory:")
+            self._conn = sqlite3.connect(":memory:", timeout=5.0, isolation_level=None, check_same_thread=False)
+        else:
+            self.path = Path(db_path).expanduser().resolve()
+            if read_only:
+                uri = self.path.as_uri() + "?mode=ro"
+                self._conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None, check_same_thread=False)
+            else:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self._conn = sqlite3.connect(str(self.path), timeout=5.0, isolation_level=None, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.create_function("summon_claim_digest", 5, self._sql_claim_digest)
-        self._init_pragmas_and_schema()
+        if not read_only:
+            self._init_pragmas_and_schema()
 
     def _sql_claim_digest(
-        self,
-        evidence_ref: str,
-        sentence: str,
-        scope_json: str,
-        receipt_id: int,
-        log_sha256: str,
+        self, evidence_ref: str, sentence: str, scope_json: str, receipt_id: int, log_sha256: str,
     ) -> str | None:
         return compute_claim_digest(
             evidence_ref, sentence, scope_json, receipt_id, log_sha256, self.evidence_roots
@@ -321,12 +330,55 @@ class Store:
     def _init_pragmas_and_schema(self) -> None:
         cur = self._conn.cursor()
         if str(self.path) != ":memory:":
-            cur.execute("PRAGMA journal_mode=WAL")
+            # Honor explicit journal mode override; default WAL on >=3.51.3 or DELETE on older builds
+            mode = os.environ.get("SUMMON_JOURNAL_MODE")
+            if not mode:
+                mode = "WAL" if self.wal_reset_safe else "DELETE"
+            cur.execute(f"PRAGMA journal_mode={mode}")
         cur.execute("PRAGMA foreign_keys=ON")
         cur.execute("PRAGMA recursive_triggers=ON")
         cur.execute("PRAGMA synchronous=FULL")
         cur.execute("PRAGMA busy_timeout=5000")
         cur.executescript(SCHEMA_SQL)
+        self._migrate(cur)
+
+    def _migrate(self, cur: sqlite3.Cursor) -> None:
+        """Idempotently migrate existing v4 alpha SQLite tables & refresh views."""
+        alters = [
+            ("account", "auth_expires_ms", "ALTER TABLE account ADD COLUMN auth_expires_ms INTEGER"),
+            ("attempt", "supervisor", "ALTER TABLE attempt ADD COLUMN supervisor TEXT"),
+            ("lease", "indeterminate", "ALTER TABLE lease ADD COLUMN indeterminate INTEGER NOT NULL DEFAULT 0"),
+        ]
+        for table, col, ddl in alters:
+            cols = {r[1] for r in cur.execute(f"PRAGMA table_info({table})").fetchall()}
+            if col not in cols:
+                cur.execute(ddl)
+        cur.execute("DROP VIEW IF EXISTS claim_status")
+        cur.executescript(
+            """CREATE VIEW claim_status AS
+               SELECT c.id, c.receipt, c.sentence, c.scope_json, c.evidence_ref, c.evidence_sha256,
+                      r.sha AS receipt_sha, r.exit_code, r.log_sha256, r.stage AS receipt_stage,
+                      t.id AS task_id, t.head AS task_head,
+                      COALESCE(
+                        r.stage = 'head_green'
+                        AND r.exit_code = 0
+                        AND r.sha = t.head
+                        AND a.ended IS NOT NULL
+                        AND a.error IS NULL
+                        AND a.head = t.head
+                        AND t.state IN ('ready', 'done')
+                        AND a.id = (SELECT max(id) FROM attempt WHERE task = t.id)
+                        AND r.id = (SELECT max(id) FROM gate_receipt WHERE attempt = a.id AND stage = 'head_green')
+                        AND c.evidence_sha256 = summon_claim_digest(
+                              c.evidence_ref, c.sentence, c.scope_json, r.id, r.log_sha256
+                            ),
+                        0
+                      ) AS valid
+               FROM claim c
+               JOIN gate_receipt r ON r.id = c.receipt
+               JOIN attempt a ON a.id = r.attempt
+               JOIN task t ON t.id = a.task;"""
+        )
 
     def close(self) -> None:
         self._conn.close()
@@ -354,11 +406,7 @@ class Store:
         return self._conn.execute(sql, params).fetchone()
 
     def append_event(
-        self,
-        kind: str,
-        data: dict[str, Any],
-        *,
-        task_id: int | None = None,
+        self, kind: str, data: dict[str, Any], *, task_id: int | None = None,
         conn: sqlite3.Connection | None = None,
     ) -> int:
         c = conn or self._conn
@@ -372,29 +420,21 @@ class Store:
                    conn: sqlite3.Connection | None = None) -> int:
         return self.append_event(kind, data, task_id=task_id, conn=conn)
 
-    # --- Accounts -------------------------------------------------------------
-
     def upsert_account(
-        self,
-        alias: str,
-        cli: str,
-        profile: str,
-        *,
-        slots: int = 2,
-        auth: str = "unknown",
-        quota: list[dict[str, Any]] | None = None,
+        self, alias: str, cli: str, profile: str, *, slots: int = 2, auth: str = "unknown",
+        auth_expires_ms: int | None = None, quota: list[dict[str, Any]] | None = None,
         policy: dict[str, Any] | None = None,
     ) -> None:
         with self.tx() as conn:
             conn.execute(
-                """INSERT INTO account(alias, cli, profile, slots, auth, quota_json, policy_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                """INSERT INTO account(alias, cli, profile, slots, auth, auth_expires_ms, quota_json, policy_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(alias) DO UPDATE SET
                      cli=excluded.cli, profile=excluded.profile, slots=excluded.slots,
-                     auth=excluded.auth, quota_json=excluded.quota_json,
-                     policy_json=excluded.policy_json""",
+                     auth=excluded.auth, auth_expires_ms=excluded.auth_expires_ms,
+                     quota_json=excluded.quota_json, policy_json=excluded.policy_json""",
                 (
-                    alias, cli, profile, max(1, int(slots)), auth,
+                    alias, cli, profile, max(1, int(slots)), auth, auth_expires_ms,
                     canonical_json(quota or []), canonical_json(policy or {}),
                 ),
             )
@@ -402,20 +442,14 @@ class Store:
 
     def list_accounts(self) -> list[dict[str, Any]]:
         rows = self.query("SELECT * FROM account ORDER BY alias")
-        out = []
-        for r in rows:
-            out.append({
-                "alias": r["alias"],
-                "cli": r["cli"],
-                "profile": r["profile"],
-                "slots": r["slots"],
-                "auth": r["auth"],
-                "quota": json.loads(r["quota_json"]),
-                "policy": json.loads(r["policy_json"]),
-            })
-        return out
-
-    # --- Tasks & DAG invariants ----------------------------------------------
+        return [
+            {
+                "alias": r["alias"], "cli": r["cli"], "profile": r["profile"],
+                "slots": r["slots"], "auth": r["auth"], "auth_expires_ms": r["auth_expires_ms"],
+                "quota": json.loads(r["quota_json"]), "policy": json.loads(r["policy_json"]),
+            }
+            for r in rows
+        ]
 
     def _has_path_after(self, conn: sqlite3.Connection, start: int, target: int) -> bool:
         seen: set[int] = set()
@@ -427,9 +461,7 @@ class Store:
             if node in seen:
                 continue
             seen.add(node)
-            rows = conn.execute(
-                "SELECT predecessor FROM task_after WHERE task = ?", (node,)
-            ).fetchall()
+            rows = conn.execute("SELECT predecessor FROM task_after WHERE task = ?", (node,)).fetchall()
             stack.extend(int(r["predecessor"]) for r in rows)
         return False
 
@@ -445,22 +477,15 @@ class Store:
         return False
 
     def add_task(
-        self,
-        spec: dict[str, Any],
-        *,
-        after: list[int] | None = None,
-        parent: int | None = None,
-        priority: int = 0,
-        due: int | None = None,
-        note: str = "",
+        self, spec: dict[str, Any], *, after: list[int] | None = None,
+        parent: int | None = None, priority: int = 0, due: int | None = None, note: str = "",
     ) -> int:
         if len(note) > MAX_NOTE_CHARS:
             raise ValueError(f"task note exceeds {MAX_NOTE_CHARS} chars")
         deps = [int(d) for d in (after or [])]
         with self.tx() as conn:
             cur = conn.execute(
-                """INSERT INTO task(parent, state, spec_json, priority, created, due, note)
-                   VALUES (?, 'queued', ?, ?, ?, ?, ?)""",
+                "INSERT INTO task(parent, state, spec_json, priority, created, due, note) VALUES (?, 'queued', ?, ?, ?, ?, ?)",
                 (parent, canonical_json(spec), int(priority), now_ms(), due, note),
             )
             tid = int(cur.lastrowid)
@@ -469,10 +494,7 @@ class Store:
             for pred in deps:
                 if pred == tid or self._has_path_after(conn, pred, tid):
                     raise ValueError(f"dependency cycle detected: {tid} after {pred}")
-                conn.execute(
-                    "INSERT OR IGNORE INTO task_after(task, predecessor) VALUES (?, ?)",
-                    (tid, pred),
-                )
+                conn.execute("INSERT OR IGNORE INTO task_after(task, predecessor) VALUES (?, ?)", (tid, pred))
             self.append_event("task.add", {"id": tid, "after": deps, "parent": parent}, task_id=tid, conn=conn)
             return tid
 
@@ -489,13 +511,8 @@ class Store:
         return d
 
     def set_task_state(
-        self,
-        task_id: int,
-        state: str,
-        *,
-        head: str | None = None,
-        reason: str | None = None,
-        note: str | None = None,
+        self, task_id: int, state: str, *, head: str | None = None,
+        reason: str | None = None, note: str | None = None,
     ) -> None:
         if state not in TASK_STATES:
             raise ValueError(f"invalid task state: {state!r}")
@@ -515,15 +532,9 @@ class Store:
                 vals.append(note)
             vals.append(task_id)
             conn.execute(f"UPDATE task SET {', '.join(sets)} WHERE id = ?", tuple(vals))
-            self.append_event(
-                "task.state",
-                {"state": state, "head": head, "reason": reason},
-                task_id=task_id,
-                conn=conn,
-            )
+            self.append_event("task.state", {"state": state, "head": head, "reason": reason}, task_id=task_id, conn=conn)
 
     def render_checkpoint(self, task_id: int) -> str:
-        """Render 6-section generated checkpoint strictly capped at 8,000 UTF-8 bytes."""
         row = self.query_one("SELECT * FROM checkpoint WHERE id = ?", (task_id,))
         if not row:
             raise KeyError(f"task {task_id} not found")
@@ -549,12 +560,13 @@ class Store:
             f"exit={last_receipt['exit_code']} log={last_receipt['log_sha256'][:12]}"
             if last_receipt else "none"
         )
-        next_act = str(spec.get("next_action") or f"resolve state={row['state']}")
+        title_or_prompt = str(spec.get("title") or spec.get("prompt") or "")[:200]
         commitments = ", ".join(f"t-{c['id']}:{c['state']}" for c in children) or "none"
         mail_lines = "; ".join(f"m{m['id']}:{m['sender']}:{m['body']}" for m in pending_msgs[:8]) or "none"
+        next_act = spec.get("next_action") or f"resolve state={row['state']}"
         sections = [
             f"# Checkpoint t-{task_id} (rev {row['revision'] or 0})",
-            f"1. Current task: {spec.get('title') or spec.get('prompt', '')[:200]} [state={row['state']}]",
+            f"1. Current task: {title_or_prompt} [state={row['state']}]",
             f"2. Last proven result: {result_txt}",
             f"3. Next action: {next_act}",
             f"4. Blockers: {', '.join(blockers) if blockers else (row['reason'] or 'none')}",

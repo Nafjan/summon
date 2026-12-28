@@ -1,0 +1,45 @@
+{
+  "schema": "summon.catalog/v1",
+  "revision": 1,
+  "verified_at": "2026-12-28T00:00:00Z",
+  "max_age_days": 30,
+  "note": "Data only — never executable code. Prices omitted/null unless verified against official docs; advisor refuses stale pricing.",
+  "profiles": [
+    {
+      "id": "coding-sub-plus-review",
+      "workload": "coding",
+      "summary": "Primary coding subscription plus a second independent vendor for reviews",
+      "vendors": ["anthropic", "openai", "google"],
+      "billing_mode": "subscription",
+      "monthly_price_usd": null,
+      "confidence": "hypothesis"
+    },
+    {
+      "id": "light-local-plus-api",
+      "workload": "coding",
+      "summary": "Local Ollama/LM Studio for bulk work plus bounded API budget for hard tasks",
+      "vendors": ["local", "openai-compat"],
+      "billing_mode": "local+payg",
+      "monthly_price_usd": null,
+      "confidence": "hypothesis"
+    },
+    {
+      "id": "research-high-quota",
+      "workload": "research",
+      "summary": "High-quota reading route (Gemini/AGY) paired with strong synthesis model (Claude/Codex)",
+      "vendors": ["google", "anthropic"],
+      "billing_mode": "subscription",
+      "monthly_price_usd": null,
+      "confidence": "hypothesis"
+    },
+    {
+      "id": "fleet-multi-pool",
+      "workload": "fleet",
+      "summary": "Isolated multi-account pools across >=2 vendors; pace maker intake to integration speed",
+      "vendors": ["anthropic", "openai", "google", "deepseek"],
+      "billing_mode": "multi-subscription",
+      "monthly_price_usd": null,
+      "confidence": "hypothesis"
+    }
+  ]
+}

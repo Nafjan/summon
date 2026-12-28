@@ -11,7 +11,10 @@ from typing import Any
 from summon_core import __version__
 from summon_core.contract import default_state_root, dispatch_verb
 from summon_setup.accounts import add_account, check_accounts
-from summon_setup.detect import discover_environment, install_preview
+from summon_setup.advisor import advise
+from summon_setup.detect import discover_environment
+from summon_setup.installer import install_cli
+from summon_setup.skill_install import install_pointer_skill
 from summon_surfaces.guide import get_guide
 from summon_surfaces.mcp_server import serve_stdio
 from summon_surfaces.status_ro import serve_readonly
@@ -25,9 +28,13 @@ def _read_prompt(prompt: str | None, prompt_file: str | None, use_stdin: bool) -
     return prompt or ""
 
 
-def _emit(payload: dict[str, Any], as_json: bool) -> int:
+def _emit(payload: dict[str, Any], as_json: bool, *, full: bool = False) -> int:
     if as_json:
         print(json.dumps(payload))
+    elif full and payload.get("checkpoint"):
+        print(payload["checkpoint"])
+    elif full and payload.get("output"):
+        print(payload["output"])
     elif payload.get("verb") == "status" and isinstance(payload.get("lines"), list):
         print("\n".join(payload["lines"]))
     else:
@@ -40,8 +47,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="version", version=f"summon {__version__}")
     sub = p.add_subparsers(dest="cmd")
 
-    # Core 6 verbs
-    pr = sub.add_parser("run", help="Run one agent task or queued wave (--all)")
+    pr = sub.add_parser("run", help="Run one agent task or parallel queued wave (--all)")
     pr.add_argument("prompt", nargs="?", default="")
     pr.add_argument("--prompt-file")
     pr.add_argument("--stdin", action="store_true")
@@ -55,6 +61,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--effort")
     pr.add_argument("--exact-model", action="store_true")
     pr.add_argument("--role", default="maker")
+    pr.add_argument("--not-vendor")
+    pr.add_argument("--not-vendor-of", type=int)
     pr.add_argument("--after", type=int, action="append")
     pr.add_argument("--parent", type=int)
     pr.add_argument("--all", action="store_true")
@@ -62,8 +70,8 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--full", action="store_true")
     pr.add_argument("--json", action="store_true")
 
-    pt = sub.add_parser("task", help="Add or list tasks")
-    pt.add_argument("action", choices=["add", "list"], nargs="?", default="list")
+    pt = sub.add_parser("task", help="Add, import, list, ack, or requeue tasks")
+    pt.add_argument("action", choices=["add", "import", "list", "ack", "requeue"], nargs="?", default="list")
     pt.add_argument("title", nargs="?")
     pt.add_argument("--prompt", default="")
     pt.add_argument("--prompt-file")
@@ -71,9 +79,12 @@ def build_parser() -> argparse.ArgumentParser:
     pt.add_argument("--write", action="store_true")
     pt.add_argument("--check")
     pt.add_argument("--cli")
+    pt.add_argument("--account")
     pt.add_argument("--model")
+    pt.add_argument("--effort")
     pt.add_argument("--role", default="maker")
     pt.add_argument("--not-vendor")
+    pt.add_argument("--not-vendor-of", type=int)
     pt.add_argument("--after", type=int, action="append")
     pt.add_argument("--parent", type=int)
     pt.add_argument("--priority", type=int, default=0)
@@ -86,17 +97,19 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--cwd", default=".")
     ps.add_argument("--json", action="store_true")
 
-    pg = sub.add_parser("gate", help="Run check, merge-gate, or inspect claim")
+    pg = sub.add_parser("gate", help="Run check, merge-gate, fault bisect, or inspect claim")
     pg.add_argument("task", type=int, nargs="?")
     pg.add_argument("--check")
     pg.add_argument("--merge", action="store_true")
     pg.add_argument("--target", default="main")
     pg.add_argument("--require-review", action="store_true")
+    pg.add_argument("--fault")
+    pg.add_argument("--good")
     pg.add_argument("--claim-id", type=int)
     pg.add_argument("--cwd", default=".")
     pg.add_argument("--json", action="store_true")
 
-    pc = sub.add_parser("capacity", help="Show RAM, accounts, WIP, and SQLite safety")
+    pc = sub.add_parser("capacity", help="Show RAM, accounts, WIP, cost/verified, SQLite safety")
     pc.add_argument("--cwd", default=".")
     pc.add_argument("--json", action="store_true")
 
@@ -108,11 +121,17 @@ def build_parser() -> argparse.ArgumentParser:
     pst.add_argument("--cwd", default=".")
     pst.add_argument("--json", action="store_true")
 
-    # Outer-ring commands
-    psu = sub.add_parser("setup", help="Zero-cost environment discovery & install preview")
+    psu = sub.add_parser("setup", help="Discovery, consent-gated CLI/skill install, plan advisor")
     psu.add_argument("--dry-run", action="store_true")
     psu.add_argument("--probe-quota", action="store_true")
     psu.add_argument("--install")
+    psu.add_argument("--install-skill", choices=["agents", "claude", "codex", "cursor", "agy", "all"])
+    psu.add_argument("--apply", action="store_true")
+    psu.add_argument("--yes", action="store_true")
+    psu.add_argument("--advise", action="store_true")
+    psu.add_argument("--workload", default="coding")
+    psu.add_argument("--budget", type=float)
+    psu.add_argument("--cwd", default=".")
     psu.add_argument("--json", action="store_true")
 
     pa = sub.add_parser("accounts", help="Manage isolated multi-account registry")
@@ -138,7 +157,6 @@ def main(argv: list[str] | None = None) -> int:
     if not args.cmd:
         parser.print_help()
         return 0
-
     if args.cmd == "mcp":
         return serve_stdio()
 
@@ -157,9 +175,24 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "setup":
         if args.install:
-            out = install_preview(args.install)
-            print(json.dumps(out, indent=2) if args.json else f"{out.get('cli')}: {out.get('command', out.get('summary'))}")
+            out = install_cli(args.install, apply=bool(args.apply), yes=bool(args.yes))
+            print(json.dumps(out, indent=2) if args.json else str(out.get("summary") or out.get("command_display") or out))
             return 0 if out.get("ok") else 1
+        if args.install_skill:
+            out = install_pointer_skill(args.install_skill, apply=bool(args.apply))
+            print(json.dumps(out, indent=2) if args.json else out["summary"])
+            return 0 if out.get("ok") else 1
+        if args.advise:
+            db = default_state_root(Path(args.cwd)) / "summon.db"
+            out = advise(workload=args.workload, budget_usd=args.budget, store_path=db)
+            if args.json:
+                print(json.dumps(out, indent=2))
+            else:
+                for w in out["warnings"]:
+                    print(f"! {w}")
+                for opt in out["options"]:
+                    print(f"- {opt['id']}: {opt['summary']} ({opt['confidence']})")
+            return 0
         rep = discover_environment(probe_quota=bool(args.probe_quota))
         if args.json:
             print(json.dumps(rep))
@@ -197,10 +230,11 @@ def main(argv: list[str] | None = None) -> int:
     payload = vars(args).copy()
     cmd = payload.pop("cmd")
     as_json = bool(payload.pop("json", False))
+    full = bool(payload.get("full", False))
     if cmd in ("run", "task"):
         payload["prompt"] = _read_prompt(payload.get("prompt"), payload.pop("prompt_file", None), bool(payload.pop("stdin", False)))
     res = dispatch_verb(cmd, payload)
-    return _emit(res, as_json)
+    return _emit(res, as_json, full=full)
 
 
 if __name__ == "__main__":
