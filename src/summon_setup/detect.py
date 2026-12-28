@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from summon_adapters import list_adapters
-from summon_core.capacity import probe_machine
+from summon_core.capacity import probe_cli_default_model, probe_machine
 from summon_core.proc import run_flags
 from summon_core.store import WAL_RESET_SAFE_VERSION, atomic_write_text, parse_sqlite_version
 from summon_setup.accounts import check_accounts
@@ -49,10 +49,13 @@ def discover_environment(*, probe_quota: bool = False) -> dict[str, Any]:
         for cid in cli_ids:
             res = futs[cid].result()
             plan = build_install_plan(cid)
+            dm = probe_cli_default_model(cid) if res["found"] else {"model": None, "source": None}
             clis.append({
                 "id": cid,
                 "found": res["found"],
                 "version": res["version"],
+                "default_model": dm["model"],
+                "default_model_source": dm["source"],
                 "install_hint": plan.get("command_display") or plan.get("manual_url"),
                 "auth_hint": plan.get("auth_after"),
             })

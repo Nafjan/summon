@@ -573,6 +573,15 @@ class Store:
             f"5. Open commitments: {commitments}",
             f"6. Mail position: last_ack={row['last_ack'] or 0}; pending={mail_lines}",
         ]
+        pin_ev = self.query_one(
+            "SELECT data_json FROM event WHERE task = ? AND kind = 'model.pin_warning' ORDER BY seq DESC LIMIT 1",
+            (task_id,),
+        )
+        if pin_ev:
+            pdata = json.loads(pin_ev["data_json"])
+            pwarns = pdata.get("warnings") or []
+            if pwarns:
+                sections.append(f"Model warnings: {'; '.join(str(w) for w in pwarns)}")
         if row["note"]:
             sections.append(f"Note: {row['note']}")
         text = "\n".join(sections)

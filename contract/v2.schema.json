@@ -30,7 +30,10 @@
       "gate_passed": { "type": ["boolean", "null"] },
       "summary": { "type": "string", "maxLength": 300 },
       "log_path": { "type": ["string", "null"] },
-      "reason": { "type": ["string", "null"] }
+      "reason": { "type": ["string", "null"] },
+      "asked_model": { "type": ["string", "null"] },
+      "cli_default_model": { "type": ["string", "null"] },
+      "warnings": { "type": "array", "items": { "type": "string" } }
     }
   }
 }

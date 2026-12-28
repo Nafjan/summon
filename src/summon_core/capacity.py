@@ -7,7 +7,9 @@ import os
 import platform
 import shutil
 import sqlite3
+import tomllib
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,7 @@ from summon_core.lease import DEFAULT_MAX_UNREAD, acquire_lease, wip_counts
 from summon_core.store import Store, now_ms
 
 QUOTA_STALE_MS = 6 * 3600 * 1000
+DEFAULT_PIN_MAX_AGE_DAYS = 30
 _DEFAULT_CLI_VENDORS = {
     "claude": "anthropic",
     "codex": "openai",
@@ -421,3 +424,115 @@ def cost_per_verified_outcome(store: Store) -> list[dict[str, Any]]:
         s["cost_per_verified_usd"] = round(s["known_cost_usd"] / v, 6) if (v > 0 and s["unknown_cost_attempts"] == 0) else "unknown"
         out.append(s)
     return out
+
+
+def _clean_model_token(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not (1 <= len(s) <= 128):
+        return None
+    if any(ch.isspace() or ord(ch) < 32 for ch in s):
+        return None
+    return s
+
+
+def probe_cli_default_model(cli: str, account_home: str | None = None) -> dict[str, Any]:
+    """Read only the non-secret CLI default model setting (0 tokens, never reads auth)."""
+    cli_key = (cli or "").strip().lower()
+    home = None if (not account_home or str(account_home).startswith("default")) else str(account_home)
+    candidates: list[tuple[Path, str, tuple[str, ...]]] = []
+
+    if cli_key == "codex":
+        base = Path(home) if home else (Path(os.environ["CODEX_HOME"]) if os.environ.get("CODEX_HOME") else Path.home() / ".codex")
+        candidates.append((base / "config.toml", "toml", ("model",)))
+    elif cli_key == "claude":
+        base = Path(home) if home else (Path(os.environ["CLAUDE_CONFIG_DIR"]) if os.environ.get("CLAUDE_CONFIG_DIR") else Path.home() / ".claude")
+        candidates.append((base / "settings.json", "json", ("model",)))
+    elif cli_key == "opencode":
+        if home:
+            candidates.append((Path(home) / "opencode.json", "json", ("model",)))
+        else:
+            if os.environ.get("XDG_CONFIG_HOME"):
+                candidates.append((Path(os.environ["XDG_CONFIG_HOME"]) / "opencode" / "opencode.json", "json", ("model",)))
+            candidates.append((Path.home() / ".config" / "opencode" / "opencode.json", "json", ("model",)))
+    elif cli_key == "kimi":
+        base = Path(home) if home else Path.home() / ".kimi"
+        candidates.append((base / "config.toml", "toml", ("default_model", "model")))
+    else:
+        return {"model": None, "source": None}
+
+    for cfg_path, fmt, keys in candidates:
+        if not cfg_path.is_file():
+            continue
+        try:
+            if fmt == "toml":
+                data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+            else:
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                continue
+            for k in keys:
+                model = _clean_model_token(data.get(k))
+                if model:
+                    return {"model": model, "source": str(cfg_path)}
+        except (OSError, ValueError, TypeError, tomllib.TOMLDecodeError):
+            continue
+    return {"model": None, "source": None}
+
+
+def check_model_pin_freshness(
+    model: str | None,
+    pinned_at: str | None,
+    *,
+    cli: str = "",
+    cli_default: str | None = None,
+    max_age_days: int = DEFAULT_PIN_MAX_AGE_DAYS,
+    require_date: bool = False,
+    now_utc: datetime | None = None,
+) -> list[str]:
+    """Return drift/staleness warnings for an explicit or saved model pin."""
+    if not model:
+        return []
+    warnings: list[str] = []
+    if cli_default and model != cli_default:
+        warnings.append(f"model_override: pinned {model!r} differs from {cli or 'cli'} default {cli_default!r}")
+    if pinned_at:
+        try:
+            dt = datetime.fromisoformat(str(pinned_at).strip().replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+        except (ValueError, TypeError):
+            warnings.append(f"pin_undated: model {model!r} has invalid pinned_at {pinned_at!r}")
+        else:
+            age_days = ((now_utc or datetime.now(timezone.utc)) - dt).total_seconds() / 86400.0
+            if age_days > max_age_days:
+                suffix = f"; {cli or 'cli'} default is {cli_default!r}" if (cli_default and cli_default != model) else ""
+                warnings.append(f"pin_stale: model {model!r} pinned {int(age_days)}d ago (>{int(max_age_days)}d){suffix}")
+    elif require_date:
+        warnings.append(f"pin_undated: saved pin {model!r} has no pinned_at date (check CLI default regularly)")
+    return warnings
+
+
+def inspect_account_model_state(account: dict[str, Any]) -> dict[str, Any]:
+    """Inspect one account's native CLI default and any saved policy pin warnings."""
+    raw_home = account.get("profile") or account.get("home")
+    acct_home = None if (not raw_home or str(raw_home).startswith("default")) else str(raw_home)
+    cli = str(account.get("cli") or "")
+    dm = probe_cli_default_model(cli, acct_home)
+    policy = account.get("policy") or {}
+    warnings: list[str] = []
+    if policy.get("pinned_model"):
+        warnings = check_model_pin_freshness(
+            str(policy["pinned_model"]),
+            policy.get("pinned_at"),
+            cli=cli,
+            cli_default=dm["model"],
+            max_age_days=int(policy.get("pin_max_age_days") or DEFAULT_PIN_MAX_AGE_DAYS),
+            require_date=True,
+        )
+    return {
+        "cli_default_model": dm["model"],
+        "cli_default_source": dm["source"],
+        "model_warnings": warnings,
+    }

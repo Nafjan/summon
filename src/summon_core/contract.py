@@ -11,9 +11,13 @@ from typing import Any
 
 from summon_core import SCHEMA_VERSION
 from summon_core.capacity import (
+    DEFAULT_PIN_MAX_AGE_DAYS,
     admit_and_reserve,
+    check_model_pin_freshness,
     cost_per_verified_outcome,
     forecast_window,
+    inspect_account_model_state,
+    probe_cli_default_model,
     probe_machine,
     sync_accounts_from_registry,
 )
@@ -123,10 +127,37 @@ def execute_task(
             summary=f"{decision.action}: {decision.reason}", reason=decision.reason,
         )
 
+    model_extra: dict[str, Any] = {}
     try:
         account = next((a for a in store.list_accounts() if a["alias"] == decision.account), None)
         if not account:
             raise RuntimeError("admitted account disappeared")
+
+        acct_home = account["profile"] if (account["profile"] and not str(account["profile"]).startswith("default")) else None
+        dm = probe_cli_default_model(account["cli"], acct_home)
+        cli_default = dm["model"]
+        policy = account.get("policy") or {}
+        asked_model = spec.get("model") or policy.get("pinned_model") or None
+        used_policy_pin = (not spec.get("model")) and bool(policy.get("pinned_model"))
+        pinned_at = policy.get("pinned_at") if used_policy_pin else spec.get("pinned_at")
+        require_date = used_policy_pin or (spec.get("model_source") == "preset") or ("pinned_at" in spec)
+        max_age = int((policy.get("pin_max_age_days") if used_policy_pin else spec.get("pin_max_age_days")) or DEFAULT_PIN_MAX_AGE_DAYS)
+        model_warnings = check_model_pin_freshness(
+            asked_model, pinned_at, cli=account["cli"], cli_default=cli_default,
+            max_age_days=max_age, require_date=require_date,
+        )
+        if model_warnings:
+            store.append_event(
+                "model.pin_warning",
+                {"asked": asked_model, "cli_default": cli_default, "warnings": model_warnings, "account": account["alias"]},
+                task_id=task_id,
+            )
+        if asked_model:
+            model_extra["asked_model"] = asked_model
+        if cli_default:
+            model_extra["cli_default_model"] = cli_default
+        if model_warnings:
+            model_extra["warnings"] = model_warnings
 
         write_mode = bool(spec.get("write"))
         base_cwd = Path(repo_cwd or spec.get("cwd") or Path.cwd()).resolve()
@@ -162,7 +193,7 @@ def execute_task(
         permission = str(spec.get("permission") or ("write" if write_mode else "read-only"))
         res = run_attempt(
             store, task_id, account, prompt, run_cwd, logs_dir,
-            permission=permission, model=spec.get("model"), effort=spec.get("effort"),
+            permission=permission, model=asked_model, effort=spec.get("effort"),
             wall_timeout_s=float(spec.get("timeout_s") or 600.0), base_sha=base_sha,
             attempt_id=attempt_id,
         )
@@ -173,7 +204,7 @@ def execute_task(
                 "run", ok=False, task=task_id, state="failed", exit_code=res.get("exit_code"),
                 served_model=res.get("served_model"), served_vendor=res.get("served_vendor"),
                 proof=res.get("proof"), summary=res.get("summary") or "attempt failed",
-                log_path=res.get("log_path"), reason=res.get("error_kind"),
+                log_path=res.get("log_path"), reason=res.get("error_kind"), extra=model_extra or None,
             )
 
         # Exact-model verification (fail closed on mismatch or unverified proof)
@@ -183,7 +214,8 @@ def execute_task(
                 store.set_task_state(task_id, "failed", reason=msg)
                 return compact("run", ok=False, task=task_id, state="failed",
                                served_model=res.get("served_model"), served_vendor=res.get("served_vendor"),
-                               proof=res.get("proof"), summary=msg, reason=msg, log_path=res.get("log_path"))
+                               proof=res.get("proof"), summary=msg, reason=msg, log_path=res.get("log_path"),
+                               extra=model_extra or None)
 
         # Post-run served-vendor independence enforcement (kills silent proxy fallback!)
         if excl_vendor:
@@ -192,13 +224,15 @@ def execute_task(
                 store.set_task_state(task_id, "unverified", reason=msg)
                 return compact("run", ok=False, task=task_id, state="unverified",
                                served_model=res.get("served_model"), served_vendor=res.get("served_vendor"),
-                               proof=res.get("proof"), summary=msg, reason=msg, log_path=res.get("log_path"))
+                               proof=res.get("proof"), summary=msg, reason=msg, log_path=res.get("log_path"),
+                               extra=model_extra or None)
             if str(res["served_vendor"]).lower() == excl_vendor:
                 msg = f"independence violated: served vendor {res['served_vendor']!r} matches excluded {excl_vendor!r}"
                 store.set_task_state(task_id, "failed", reason=msg)
                 return compact("run", ok=False, task=task_id, state="failed",
                                served_model=res.get("served_model"), served_vendor=res.get("served_vendor"),
-                               proof=res.get("proof"), summary=msg, reason=msg, log_path=res.get("log_path"))
+                               proof=res.get("proof"), summary=msg, reason=msg, log_path=res.get("log_path"),
+                               extra=model_extra or None)
 
         head_sha = base_sha
         if write_mode:
@@ -219,33 +253,38 @@ def execute_task(
                     msg = f"red_first failed: base check exit={red['exit_code']} on {base_sha[:12]}"
                     store.set_task_state(task_id, "failed", head=head_sha, reason=msg)
                     return compact("run", ok=False, task=task_id, state="failed", exit_code=red["exit_code"],
-                                   head=head_sha, gate_passed=False, summary=msg, log_path=red["log_path"], reason=msg)
+                                   head=head_sha, gate_passed=False, summary=msg, log_path=red["log_path"],
+                                   reason=msg, extra=model_extra or None)
 
             chk = run_check(store, attempt_id, check_argv, run_cwd, logs_dir, stage="head_green", sha=head_sha)
             gate_passed = bool(chk["passed"])
             new_state = "ready" if gate_passed else "failed"
             store.set_task_state(task_id, new_state, head=head_sha,
                                  reason=None if gate_passed else f"check failed (exit {chk['exit_code']})")
-            extra = {"output": res.get("full_text")} if full else None
+            extra = dict(model_extra)
+            if full:
+                extra["output"] = res.get("full_text")
             return compact(
                 "run", ok=gate_passed, task=task_id, state=new_state, exit_code=chk["exit_code"],
                 head=head_sha, served_model=res.get("served_model"), served_vendor=res.get("served_vendor"),
                 proof=res.get("proof"), gate_passed=gate_passed,
                 summary=res.get("summary") or ("gate passed" if gate_passed else "gate failed"),
-                log_path=chk["log_path"], extra=extra,
+                log_path=chk["log_path"], extra=extra or None,
             )
 
         # Read-only Q&A ends as 'done' (prevents 10-question WIP lockup!); write without --check stays 'unverified'
         final_state = "done" if not write_mode else "unverified"
         store.set_task_state(task_id, final_state, head=head_sha,
                              reason=None if not write_mode else "no --check defined")
-        extra = {"output": res.get("full_text")} if full else None
+        extra = dict(model_extra)
+        if full:
+            extra["output"] = res.get("full_text")
         return compact(
             "run", ok=True, task=task_id, state=final_state, exit_code=res.get("exit_code"),
             head=head_sha, served_model=res.get("served_model"), served_vendor=res.get("served_vendor"),
             proof=res.get("proof"), gate_passed=None,
             summary=res.get("summary") or f"completed ({final_state})",
-            log_path=res.get("log_path"), extra=extra,
+            log_path=res.get("log_path"), extra=extra or None,
         )
     except Exception as exc:
         err = f"execution_error: {str(exc)[:180]}"
@@ -309,6 +348,9 @@ def import_wave_jsonl(store: Store, jsonl_path: Path, default_cwd: Path) -> list
             "not_vendor": item.get("not_vendor"),
             "not_vendor_of": key_to_id.get(item.get("not_vendor_of")) if isinstance(item.get("not_vendor_of"), str) else item.get("not_vendor_of"),
         }
+        for opt_key in ("pinned_at", "pin_max_age_days", "model_source"):
+            if item.get(opt_key) is not None:
+                spec[opt_key] = item[opt_key]
         tid = store.add_task(spec, after=resolved_after, priority=int(item.get("priority") or 0))
         if item.get("id"):
             key_to_id[str(item["id"])] = tid
@@ -331,6 +373,8 @@ def cockpit_lines(store: Store) -> list[str]:
             fc = forecast_window(w, reserve_pct=float(a["policy"].get("reserve_percent", 20)))
             if fc["status"] not in ("ok", "unknown"):
                 cap_parts.append(f"{a['alias']}:{fc['kind']}:{fc['status']}")
+        if any(w.startswith(("pin_stale:", "pin_undated:")) for w in inspect_account_model_state(a)["model_warnings"]):
+            cap_parts.append(f"{a['alias']}:PIN_STALE")
     mem = probe_machine()["memory"]
     ram_txt = f"RAM {mem['free_mb']}MB free" if mem["free_mb"] is not None else "RAM unknown"
     return [
@@ -457,12 +501,23 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
         if verb == "capacity":
             mach = probe_machine(root)
             accts = store.list_accounts()
+            model_warnings: list[str] = []
+            for a in accts:
+                mstate = inspect_account_model_state(a)
+                a["cli_default_model"] = mstate["cli_default_model"]
+                a["model_warnings"] = mstate["model_warnings"]
+                model_warnings.extend(f"{a['alias']}: {w}" for w in mstate["model_warnings"])
             wc = wip_counts(store)
             cpv = cost_per_verified_outcome(store)
+            cap_extra: dict[str, Any] = {
+                "machine": mach, "accounts": accts, "wip": wc, "cost_per_verified": cpv,
+                "sqlite_version": store.sqlite_version, "wal_reset_safe": store.wal_reset_safe,
+            }
+            if model_warnings:
+                cap_extra["model_warnings"] = model_warnings
             return compact("capacity", ok=True,
                            summary=f"ram_free={mach['memory']['free_mb']}MB accounts={len(accts)} unread={wc['unread_and_reserved']}",
-                           extra={"machine": mach, "accounts": accts, "wip": wc, "cost_per_verified": cpv,
-                                  "sqlite_version": store.sqlite_version, "wal_reset_safe": store.wal_reset_safe})
+                           extra=cap_extra)
 
         if verb == "status":
             if args.get("show") is not None:

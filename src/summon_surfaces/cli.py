@@ -39,6 +39,9 @@ def _emit(payload: dict[str, Any], as_json: bool, *, full: bool = False) -> int:
         print("\n".join(payload["lines"]))
     else:
         print(payload.get("summary") or ("ok" if payload.get("ok") else "error"))
+    if not as_json and isinstance(payload.get("warnings"), list):
+        for w in payload["warnings"]:
+            print(f"! {w}")
     return 0 if payload.get("ok", True) else 1
 
 
@@ -197,7 +200,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             print(json.dumps(rep))
         else:
-            found = [c["id"] for c in rep["clis"] if c["found"]]
+            found = [
+                f"{c['id']}({c['default_model']})" if c.get("default_model") else c["id"]
+                for c in rep["clis"] if c["found"]
+            ]
             print(f"Machine: {rep['machine']['os']} {rep['machine']['cpus']}c · RAM {rep['machine']['memory']['free_mb']}MB free")
             print(f"SQLite:  {rep['sqlite']['version']} (wal_reset_safe={rep['sqlite']['wal_reset_safe']})")
             print(f"CLIs:    {', '.join(found) or 'none'}  (0 model calls, 0 credits)")
@@ -219,7 +225,10 @@ def main(argv: list[str] | None = None) -> int:
             if not rows:
                 print("no registered accounts (use: summon accounts add <alias> --cli <cli> --home <dir>)")
             for r in rows:
-                print(f"{r['alias']} ({r['cli']}) auth={r['auth_status']} isolation={r.get('isolation_level', 'unknown')}")
+                dm = f" default={r['cli_default_model']}" if r.get("cli_default_model") else ""
+                print(f"{r['alias']} ({r['cli']}) auth={r['auth_status']} isolation={r.get('isolation_level', 'unknown')}{dm}")
+                for w in r.get("model_warnings") or []:
+                    print(f"  ! {w}")
         return 0
 
     if args.cmd == "status" and args.serve_ro:

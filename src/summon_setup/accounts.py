@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from summon_adapters import get_adapter
+from summon_core.capacity import inspect_account_model_state
 from summon_core.store import atomic_write_text
 
 ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -132,6 +133,7 @@ def check_accounts(
             adapter = get_adapter(str(info["cli"]))
             auth = adapter.probe_auth(home)
             quotas = [w.to_dict() for w in adapter.probe_quota(home)] if probe_quota else []
+            mstate = inspect_account_model_state({"cli": adapter.name, "home": home, "policy": info.get("policy") or {}})
             rows.append({
                 "alias": alias,
                 "cli": adapter.name,
@@ -139,6 +141,8 @@ def check_accounts(
                 "home_present": exists,
                 "auth_status": auth.status,
                 "auth_detail": auth.detail,
+                "cli_default_model": mstate["cli_default_model"],
+                "model_warnings": mstate["model_warnings"],
                 "quota": quotas,
             })
         except Exception as exc:

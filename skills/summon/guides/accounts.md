@@ -16,3 +16,4 @@ summon setup --dry-run
 - **Overlap blocked:** Two aliases cannot share the same home directory (prevents OAuth refresh-token invalidation). Symlinks, junctions, and in-tree paths are rejected.
 - **Free quota probes:** Codex uses unpinned `codex app-server` (`account/rateLimits/read`), tracking **both** 5h and weekly windows per account. Unknown stays `unknown`, never `100%`.
 - **Auth expiry:** Expired logins hold the *account*, not the task (safe class tasks fall back cleanly).
+- **Model freshness:** Omit `--model` to inherit each CLI's native default. `setup`/`capacity` reads local defaults at zero cost and warns if a pinned model drifts or goes stale (>30d).

@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import sys
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+VERSIONED_MODEL_RE = re.compile(
+    r"\b(?:gpt-\d[\w.-]*|claude-(?:opus|sonnet|haiku|fable)-[\w.-]+|gemini-\d[\w.-]*|deepseek-v\d[\w.-]*|glm-\d[\w.-]*|kimi-k\d[\w.-]*|k\d+\.\d+-pro)\b",
+    re.IGNORECASE,
+)
 
 RING_CAPS = {
     "summon_core": 8000,
@@ -26,6 +33,18 @@ MCP_RESPONSE_MAX_BYTES = 2500
 
 def count_lines(path: Path) -> int:
     return len(path.read_text(encoding="utf-8").splitlines())
+
+
+def check_docs_no_hardcoded_model_pins(paths: list[Path]) -> list[str]:
+    errs: list[str] = []
+    for p in paths:
+        if not p.exists():
+            continue
+        text = p.read_text(encoding="utf-8")
+        for m in VERSIONED_MODEL_RE.finditer(text):
+            label = p.relative_to(ROOT) if p.is_relative_to(ROOT) else p.name
+            errs.append(f"hardcoded versioned model pin {m.group(0)!r} in {label}")
+    return errs
 
 
 def _imports_in_file(path: Path) -> list[str]:
@@ -116,6 +135,24 @@ def run_gates() -> tuple[bool, list[str], dict[str, int]]:
             errors.append(f"guide {g.name} has {gl} lines > {GUIDE_MAX_LINES}")
         if gb > GUIDE_MAX_BYTES:
             errors.append(f"guide {g.name} has {gb} bytes > {GUIDE_MAX_BYTES}")
+
+    doc_paths = [skill_md, *sorted((ROOT / "skills" / "summon" / "guides").glob("*.md"))]
+    errors.extend(check_docs_no_hardcoded_model_pins(doc_paths))
+
+    catalog_path = ROOT / "src" / "summon_setup" / "catalog.json"
+    if catalog_path.exists():
+        cat = json.loads(catalog_path.read_text(encoding="utf-8"))
+        va = cat.get("verified_at")
+        if not isinstance(va, str) or not va.strip():
+            errors.append("catalog.json missing non-empty verified_at timestamp")
+        else:
+            try:
+                datetime.fromisoformat(va.strip().replace("Z", "+00:00"))
+            except ValueError:
+                errors.append(f"catalog.json invalid verified_at timestamp: {va!r}")
+        for prof in cat.get("profiles") or []:
+            if isinstance(prof, dict) and prof.get("pinned_model") and not prof.get("pinned_at"):
+                errors.append(f"catalog.json profile {prof.get('id')!r} sets pinned_model without pinned_at")
 
     # Single-schema parity check (CLI + MCP tools/list full serialized response!)
     schema = json.loads((ROOT / "contract" / "v2.schema.json").read_text(encoding="utf-8"))
