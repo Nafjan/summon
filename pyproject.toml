@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "summon-cli"
+version = "4.0.0a1"
+description = "Lightweight, cross-vendor AI agent dispatcher and verifiable fleet kernel"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[project.scripts]
+summon = "summon_surfaces.cli:main"
+
+# External adapter packages register here without modifying the kernel:
+# [project.entry-points."summon.adapters"]
+# my_cli = "my_pkg.adapter:create_adapter"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+packages = ["summon_core", "summon_adapters", "summon_setup", "summon_surfaces"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

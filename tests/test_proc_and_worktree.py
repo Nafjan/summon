@@ -1,0 +1,69 @@
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from summon_core.proc import close_job, is_process_alive, spawn_contained, stop_tree
+from summon_core.store import Store
+from summon_core.worktree import commit_all, create_worktree, gc_worktrees, is_clean
+
+
+def test_contained_spawn_kills_grandchild_tree(tmp_path: Path) -> None:
+    pid_file = tmp_path / "grand.pid"
+    parent_code = (
+        "import subprocess, sys, time; "
+        f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        f"open({str(pid_file)!r}, 'w').write(str(p.pid)); "
+        "time.sleep(60)"
+    )
+    cp = spawn_contained([sys.executable, "-c", parent_code], stdin_pipe=False)
+    try:
+        deadline = time.monotonic() + 5.0
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert pid_file.exists(), "grandchild pid file was not written"
+        grand_pid = int(pid_file.read_text().strip())
+        assert is_process_alive(grand_pid, None)
+        assert stop_tree(cp)
+        time.sleep(0.3)
+        assert not is_process_alive(grand_pid, None), "grandchild survived stop_tree!"
+    finally:
+        close_job(cp)
+
+
+def _init_repo(repo: Path) -> str:
+    repo.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def test_worktree_create_eol_and_safe_gc(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    state = tmp_path / "state"
+    base_sha = _init_repo(repo)
+    wt, branch, got_base = create_worktree(repo, state, "lane-1")
+    assert got_base == base_sha
+    assert branch.startswith("summon/lane-1-")
+    assert is_clean(wt)
+
+    # Dirty tree must NOT be pruned by gc
+    (wt / "dirty.txt").write_text("keep me\n", encoding="utf-8")
+    with Store(state / "summon.db") as st:
+        res1 = gc_worktrees(repo, st, state)
+        assert str(wt.resolve()) in res1["skipped"]
+        assert wt.exists()
+
+        # Once committed/clean and unleased, gc removes it cleanly
+        commit_all(wt, "clean commit")
+        res2 = gc_worktrees(repo, st, state)
+        assert str(wt.resolve()) in res2["removed"]
+        assert not wt.exists()

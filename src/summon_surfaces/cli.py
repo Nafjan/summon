@@ -1,0 +1,207 @@
+"""Thin CLI surface: 6 core verbs + setup/accounts/guide/mcp outer commands."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from summon_core import __version__
+from summon_core.contract import default_state_root, dispatch_verb
+from summon_setup.accounts import add_account, check_accounts
+from summon_setup.detect import discover_environment, install_preview
+from summon_surfaces.guide import get_guide
+from summon_surfaces.mcp_server import serve_stdio
+from summon_surfaces.status_ro import serve_readonly
+
+
+def _read_prompt(prompt: str | None, prompt_file: str | None, use_stdin: bool) -> str:
+    if use_stdin or prompt == "-":
+        return sys.stdin.read()
+    if prompt_file:
+        return Path(prompt_file).read_text(encoding="utf-8")
+    return prompt or ""
+
+
+def _emit(payload: dict[str, Any], as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(payload))
+    elif payload.get("verb") == "status" and isinstance(payload.get("lines"), list):
+        print("\n".join(payload["lines"]))
+    else:
+        print(payload.get("summary") or ("ok" if payload.get("ok") else "error"))
+    return 0 if payload.get("ok", True) else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="summon", description="Lightweight cross-vendor AI dispatcher & fleet kernel.")
+    p.add_argument("--version", action="version", version=f"summon {__version__}")
+    sub = p.add_subparsers(dest="cmd")
+
+    # Core 6 verbs
+    pr = sub.add_parser("run", help="Run one agent task or queued wave (--all)")
+    pr.add_argument("prompt", nargs="?", default="")
+    pr.add_argument("--prompt-file")
+    pr.add_argument("--stdin", action="store_true")
+    pr.add_argument("--cwd", default=".")
+    pr.add_argument("--write", action="store_true")
+    pr.add_argument("--check")
+    pr.add_argument("--red-first", action="store_true")
+    pr.add_argument("--cli")
+    pr.add_argument("--account")
+    pr.add_argument("--model")
+    pr.add_argument("--effort")
+    pr.add_argument("--exact-model", action="store_true")
+    pr.add_argument("--role", default="maker")
+    pr.add_argument("--after", type=int, action="append")
+    pr.add_argument("--parent", type=int)
+    pr.add_argument("--all", action="store_true")
+    pr.add_argument("--max", type=int, default=4)
+    pr.add_argument("--full", action="store_true")
+    pr.add_argument("--json", action="store_true")
+
+    pt = sub.add_parser("task", help="Add or list tasks")
+    pt.add_argument("action", choices=["add", "list"], nargs="?", default="list")
+    pt.add_argument("title", nargs="?")
+    pt.add_argument("--prompt", default="")
+    pt.add_argument("--prompt-file")
+    pt.add_argument("--cwd", default=".")
+    pt.add_argument("--write", action="store_true")
+    pt.add_argument("--check")
+    pt.add_argument("--cli")
+    pt.add_argument("--model")
+    pt.add_argument("--role", default="maker")
+    pt.add_argument("--not-vendor")
+    pt.add_argument("--after", type=int, action="append")
+    pt.add_argument("--parent", type=int)
+    pt.add_argument("--priority", type=int, default=0)
+    pt.add_argument("--json", action="store_true")
+
+    ps = sub.add_parser("send", help="Send a <=500 char message to one task")
+    ps.add_argument("recipient", type=int)
+    ps.add_argument("body")
+    ps.add_argument("--sender", default="operator")
+    ps.add_argument("--cwd", default=".")
+    ps.add_argument("--json", action="store_true")
+
+    pg = sub.add_parser("gate", help="Run check, merge-gate, or inspect claim")
+    pg.add_argument("task", type=int, nargs="?")
+    pg.add_argument("--check")
+    pg.add_argument("--merge", action="store_true")
+    pg.add_argument("--target", default="main")
+    pg.add_argument("--require-review", action="store_true")
+    pg.add_argument("--claim-id", type=int)
+    pg.add_argument("--cwd", default=".")
+    pg.add_argument("--json", action="store_true")
+
+    pc = sub.add_parser("capacity", help="Show RAM, accounts, WIP, and SQLite safety")
+    pc.add_argument("--cwd", default=".")
+    pc.add_argument("--json", action="store_true")
+
+    pst = sub.add_parser("status", help="5-line exception-first cockpit or task checkpoint")
+    pst.add_argument("--show", type=int)
+    pst.add_argument("--full", action="store_true")
+    pst.add_argument("--serve-ro", action="store_true")
+    pst.add_argument("--bind", default="127.0.0.1:8787")
+    pst.add_argument("--cwd", default=".")
+    pst.add_argument("--json", action="store_true")
+
+    # Outer-ring commands
+    psu = sub.add_parser("setup", help="Zero-cost environment discovery & install preview")
+    psu.add_argument("--dry-run", action="store_true")
+    psu.add_argument("--probe-quota", action="store_true")
+    psu.add_argument("--install")
+    psu.add_argument("--json", action="store_true")
+
+    pa = sub.add_parser("accounts", help="Manage isolated multi-account registry")
+    pa.add_argument("action", choices=["list", "add", "check"], nargs="?", default="list")
+    pa.add_argument("alias", nargs="?")
+    pa.add_argument("--cli")
+    pa.add_argument("--home")
+    pa.add_argument("--slots", type=int, default=2)
+    pa.add_argument("--probe-quota", action="store_true")
+    pa.add_argument("--json", action="store_true")
+
+    pgu = sub.add_parser("guide", help="Load a short topic card on demand")
+    pgu.add_argument("topic", nargs="?")
+    pgu.add_argument("--json", action="store_true")
+
+    sub.add_parser("mcp", help="Run ultra-lean stdio MCP server")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.cmd:
+        parser.print_help()
+        return 0
+
+    if args.cmd == "mcp":
+        return serve_stdio()
+
+    if args.cmd == "guide":
+        res = get_guide(args.topic)
+        if args.json:
+            print(json.dumps(res))
+        elif "content" in res:
+            print(res["content"])
+        elif "topics" in res:
+            for k, v in res["topics"].items():
+                print(f"{k}: {v}")
+        else:
+            print(res.get("summary", ""))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "setup":
+        if args.install:
+            out = install_preview(args.install)
+            print(json.dumps(out, indent=2) if args.json else f"{out.get('cli')}: {out.get('command', out.get('summary'))}")
+            return 0 if out.get("ok") else 1
+        rep = discover_environment(probe_quota=bool(args.probe_quota))
+        if args.json:
+            print(json.dumps(rep))
+        else:
+            found = [c["id"] for c in rep["clis"] if c["found"]]
+            print(f"Machine: {rep['machine']['os']} {rep['machine']['cpus']}c · RAM {rep['machine']['memory']['free_mb']}MB free")
+            print(f"SQLite:  {rep['sqlite']['version']} (wal_reset_safe={rep['sqlite']['wal_reset_safe']})")
+            print(f"CLIs:    {', '.join(found) or 'none'}  (0 model calls, 0 credits)")
+            print(f"Hint:    {rep['advisor_note']}")
+        return 0
+
+    if args.cmd == "accounts":
+        if args.action == "add":
+            if not args.alias or not args.cli:
+                print("accounts add requires ALIAS and --cli", file=sys.stderr)
+                return 2
+            entry = add_account(args.alias, args.cli, args.home, slots=args.slots, dispatch_cwd=Path.cwd())
+            print(json.dumps(entry) if args.json else f"added {entry['alias']} ({entry['cli']}, isolation={entry['isolation_level']})")
+            return 0
+        rows = check_accounts(probe_quota=bool(args.probe_quota))
+        if args.json:
+            print(json.dumps({"accounts": rows}))
+        else:
+            if not rows:
+                print("no registered accounts (use: summon accounts add <alias> --cli <cli> --home <dir>)")
+            for r in rows:
+                print(f"{r['alias']} ({r['cli']}) auth={r['auth_status']} isolation={r.get('isolation_level', 'unknown')}")
+        return 0
+
+    if args.cmd == "status" and args.serve_ro:
+        host, _, port_s = args.bind.rpartition(":")
+        serve_readonly(default_state_root(Path(args.cwd)), host or "127.0.0.1", int(port_s or 8787))
+        return 0
+
+    payload = vars(args).copy()
+    cmd = payload.pop("cmd")
+    as_json = bool(payload.pop("json", False))
+    if cmd in ("run", "task"):
+        payload["prompt"] = _read_prompt(payload.get("prompt"), payload.pop("prompt_file", None), bool(payload.pop("stdin", False)))
+    res = dispatch_verb(cmd, payload)
+    return _emit(res, as_json)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

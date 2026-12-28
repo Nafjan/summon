@@ -1,0 +1,28 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# Local agent / review scratch (never commit private state)
+.agents/
+.claude/
+.impeccable/
+.summon-review/
+.summon-review-prompts/
+.tmp-roadmap-live-conversations/
+.tmp-roadmap-live-roster/
+graphify-out/
+tmp-agy-smoke/
+tmp_agy_smoke.py
+missing-root/
+--print
+
+# SQLite local store files
+*.db
+*.db-wal
+*.db-shm

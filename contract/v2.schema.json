@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "schema": "summon.v2",
+  "title": "Summon v4 Single 6-Verb Core Contract",
+  "core_verbs": ["run", "task", "send", "gate", "capacity", "status"],
+  "outer_commands": ["setup", "accounts", "guide", "mcp"],
+  "mcp_tools": [
+    "summon_run",
+    "summon_task",
+    "summon_send",
+    "summon_gate",
+    "summon_capacity",
+    "summon_status",
+    "summon_guide"
+  ],
+  "compact_response": {
+    "type": "object",
+    "required": ["schema", "ok", "verb", "summary"],
+    "properties": {
+      "schema": { "type": "string", "const": "summon.v2" },
+      "ok": { "type": "boolean" },
+      "verb": { "type": "string" },
+      "task": { "type": ["integer", "null"] },
+      "state": { "type": ["string", "null"] },
+      "exit_code": { "type": ["integer", "null"] },
+      "head": { "type": ["string", "null"] },
+      "served_model": { "type": ["string", "null"] },
+      "served_vendor": { "type": ["string", "null"] },
+      "proof": { "type": ["string", "null"], "enum": ["reported", "inferred", "absent", null] },
+      "gate_passed": { "type": ["boolean", "null"] },
+      "summary": { "type": "string", "maxLength": 300 },
+      "log_path": { "type": ["string", "null"] },
+      "reason": { "type": ["string", "null"] }
+    }
+  }
+}

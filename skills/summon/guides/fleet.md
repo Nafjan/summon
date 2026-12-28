@@ -1,0 +1,18 @@
+# Fleet Guide (Level 2-3 Waves)
+
+Same 6 verbs scale from 1 agent to multi-stream waves.
+
+## Build + Independent Review (exact commit, no prose story)
+```bash
+summon task add build --write --check "pytest -q" --prompt-file build.md
+summon task add review --after 1 --not-vendor anthropic --prompt-file review.md
+summon run --all --max 8
+```
+
+## Key Invariants
+- **WIP backpressure:** Default `max_unread_results=10`. Makers wait while unread + reserved makers reach the cap; reviewers and mergers remain eligible so integration never starves.
+- **Aging fairness:** Queued priority rises +1 every 15 minutes waiting; every 4th slot picks the oldest ordinary job (`priority <= 0`).
+- **Served-vendor independence:** `--not-vendor` checks the *reported* served model vendor, never the CLI name (e.g., AGY serving Claude maps to `anthropic`).
+- **No drafts:** Passed changes go straight to `summon gate <id> --merge`.
+- **Two-type holds:** Discretionary quota brakes require a valid `substitute_route`. Security, auth, exact-pin, and spend holds halt with `MANUAL_REQUIRED`.
+- **Level 4 gating:** Keep `parent` on tasks; enable recursive autonomous leads only after measured waves show 40 agents beat 20 by >= 1.3x at equal spend.
