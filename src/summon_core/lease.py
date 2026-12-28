@@ -6,13 +6,23 @@ import json
 import sqlite3
 from typing import Any
 
-from summon_core.proc import is_process_alive
+from summon_core.proc import is_process_alive, verify_descendants_dead
 from summon_core.store import Store, now_ms
 
 DEFAULT_MAX_UNREAD = 10
 DEFAULT_LEASE_TTL_MS = 10 * 60 * 1000
 AGING_STEP_MIN = 15
 FAR_FUTURE_MS = 4102444800_000  # 2100-01-01 UTC (indeterminate side-effect lock)
+
+
+def _supervisor_alive(supervisor: str | None) -> bool:
+    if not supervisor:
+        return False
+    try:
+        spid = int(str(supervisor).split(":")[1])
+        return is_process_alive(spid, supervisor)
+    except Exception:
+        return False
 
 
 def acquire_lease(
@@ -28,7 +38,7 @@ def acquire_lease(
         ts = now_ms()
         row = c.execute(
             """SELECT l.holder, l.fence, l.expires, l.indeterminate,
-                      a.pid, a.birth, t.state AS task_state, t.spec_json
+                      a.pid, a.birth, a.supervisor, a.ended, t.state AS task_state, t.spec_json
                FROM lease l
                LEFT JOIN attempt a ON a.id = l.holder
                LEFT JOIN task t ON t.id = a.task
@@ -38,10 +48,14 @@ def acquire_lease(
         if row is not None and int(row["holder"]) != int(attempt_id):
             if int(row["indeterminate"]) == 1 or int(row["expires"]) > ts:
                 return None
+            if _supervisor_alive(row["supervisor"]):
+                return None
             if row["task_state"] == "unknown" and row["spec_json"]:
                 if json.loads(row["spec_json"]).get("side_effects"):
                     return None
             if is_process_alive(row["pid"], row["birth"]):
+                return None
+            if (row["ended"] is None or row["task_state"] == "unknown") and row["pid"] and not verify_descendants_dead(row["pid"], row["birth"]):
                 return None
         fence = store.next_fence("lease.acquire", {"resource": resource, "attempt": attempt_id}, conn=c)
         c.execute(
@@ -101,14 +115,20 @@ def reconcile_expired_leases(store: Store) -> dict[str, list[int]]:
                WHERE l.expires <= ? AND l.indeterminate = 0""",
             (ts,),
         ).fetchall()
+        seen_pinned: set[int] = set()
         for r in rows:
+            if int(r["holder"]) in seen_pinned:
+                continue
             spec = json.loads(r["spec_json"])
             if r["ended"] is not None:
-                if r["task_state"] == "unknown" and spec.get("side_effects"):
+                if _supervisor_alive(r["supervisor"]):
+                    continue
+                if r["task_state"] == "unknown" and (spec.get("side_effects") or (r["pid"] and not verify_descendants_dead(r["pid"], r["birth"]))):
                     conn.execute(
-                        "UPDATE lease SET indeterminate = 1, expires = ? WHERE resource = ? AND holder = ?",
-                        (FAR_FUTURE_MS, r["resource"], r["holder"]),
+                        "UPDATE lease SET indeterminate = 1, expires = ? WHERE holder = ?",
+                        (FAR_FUTURE_MS, r["holder"]),
                     )
+                    seen_pinned.add(int(r["holder"]))
                     store.append_event("lease.indeterminate", {"resource": r["resource"], "attempt": int(r["holder"])},
                                        task_id=int(r["task"]), conn=conn)
                     held_unknown.append(int(r["task"]))
@@ -118,23 +138,21 @@ def reconcile_expired_leases(store: Store) -> dict[str, list[int]]:
                                    task_id=int(r["task"]), conn=conn)
                 released.append(int(r["holder"]))
                 continue
-            sup_alive = False
-            if r["supervisor"]:
-                try:
-                    spid = int(str(r["supervisor"]).split(":")[1])
-                    sup_alive = is_process_alive(spid, r["supervisor"])
-                except Exception:
-                    sup_alive = False
+            sup_alive = _supervisor_alive(r["supervisor"])
             if sup_alive or is_process_alive(r["pid"], r["birth"]):
                 continue
-            if spec.get("side_effects"):
+            tree_dead = (not r["pid"]) or verify_descendants_dead(r["pid"], r["birth"])
+            if spec.get("side_effects") or not tree_dead:
                 conn.execute(
-                    "UPDATE lease SET indeterminate = 1, expires = ? WHERE resource = ? AND holder = ?",
-                    (FAR_FUTURE_MS, r["resource"], r["holder"]),
+                    "UPDATE lease SET indeterminate = 1, expires = ? WHERE holder = ?",
+                    (FAR_FUTURE_MS, r["holder"]),
                 )
+                seen_pinned.add(int(r["holder"]))
+                if not tree_dead:
+                    conn.execute("UPDATE attempt SET ended = ?, error = 'orphaned_process' WHERE id = ? AND ended IS NULL", (ts, r["holder"]))
                 conn.execute(
-                    "UPDATE task SET state = 'unknown', reason = 'lease expired; side effect indeterminate' WHERE id = ?",
-                    (r["task"],),
+                    "UPDATE task SET state = 'unknown', reason = ? WHERE id = ?",
+                    ("lease expired; side effect indeterminate" if spec.get("side_effects") else "orphaned descendant termination unverified", r["task"]),
                 )
                 store.append_event("lease.indeterminate", {"resource": r["resource"], "attempt": int(r["holder"])},
                                    task_id=int(r["task"]), conn=conn)

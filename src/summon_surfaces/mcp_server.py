@@ -1,20 +1,22 @@
-"""Ultra-lean stdio MCP server over the 6-verb Core contract (response < 2.5 KB)."""
+"""Ultra-lean concurrent stdio MCP server over the 6-verb Core contract (< 2.5 KB wire)."""
 
 from __future__ import annotations
 
 import json
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from summon_core import __version__
 from summon_core.contract import dispatch_verb
 from summon_surfaces.guide import get_guide
 
-# Compact schemas to keep context-window footprint minimal (~480 tokens total).
+# Compact schemas keep serialized wire tools/list strictly < 2,500 bytes.
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "summon_run",
-        "description": "Run one task or wave (--all). Compact output.",
+        "description": "Run",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -22,68 +24,81 @@ TOOLS: list[dict[str, Any]] = [
                 "write": {"type": "boolean"}, "check": {"type": "string"},
                 "cli": {"type": "string"}, "account": {"type": "string"},
                 "model": {"type": "string"}, "effort": {"type": "string"},
-                "all": {"type": "boolean"}, "max": {"type": "integer"}, "full": {"type": "boolean"},
+                "exact_model": {"type": "boolean"}, "resumable": {"type": "boolean"},
+                "live_steer": {"type": "boolean"}, "resume_ref": {"type": "string"},
+                "due_min": {"type": "number"}, "all": {"type": "boolean"},
+                "max": {"type": "integer"}, "full": {"type": "boolean"},
             },
             "required": ["cwd"],
         },
     },
     {
         "name": "summon_task",
-        "description": "Add, import, list, ack, or requeue tasks.",
+        "description": "add|import|list|ack|requeue|stop|cancel|assign|hold|release|reply|accept|reconcile|due",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["add", "import", "list", "ack", "requeue"]},
-                "cwd": {"type": "string"}, "title": {"type": "string"},
-                "prompt": {"type": "string"}, "write": {"type": "boolean"},
-                "check": {"type": "string"}, "after": {"type": "array", "items": {"type": "integer"}},
-                "not_vendor": {"type": "string"}, "priority": {"type": "integer"},
+                "action": {"type": "string"}, "cwd": {"type": "string"},
+                "title": {"type": "string"}, "prompt": {"type": "string"},
+                "write": {"type": "boolean"}, "check": {"type": "string"},
+                "cli": {"type": "string"}, "account": {"type": "string"},
+                "model": {"type": "string"}, "effort": {"type": "string"},
+                "after": {"type": "array", "items": {"type": "integer"}},
+                "resume": {"type": "string"}, "fresh": {"type": "boolean"}, "reason": {"type": "string"},
+                "due_min": {"type": "number"}, "quota_brake": {"type": "boolean"},
+                "substitute": {"type": "string"}, "approve_once": {"type": "boolean"},
+                "requeue": {"type": "boolean"}, "cancel": {"type": "boolean"},
             },
             "required": ["cwd"],
         },
     },
     {
         "name": "summon_send",
-        "description": "Send <=500 char order to one task ID.",
+        "description": "Order",
         "inputSchema": {
             "type": "object",
-            "properties": {"cwd": {"type": "string"}, "recipient": {"type": "integer"}, "body": {"type": "string"}},
+            "properties": {"cwd": {"type": "string"}, "recipient": {"type": "integer"}, "body": {"type": "string"}, "now": {"type": "boolean"}},
             "required": ["cwd", "recipient", "body"],
         },
     },
     {
         "name": "summon_gate",
-        "description": "Check SHA, merge, fault bisect, or claim status.",
+        "description": "Gate",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "cwd": {"type": "string"}, "task": {"type": "integer"},
-                "check": {"type": "string"}, "merge": {"type": "boolean"},
-                "target": {"type": "string"}, "require_review": {"type": "boolean"},
-                "fault": {"type": "string"}, "claim_id": {"type": "integer"},
+                "cwd": {"type": "string"}, "task": {"type": "integer"}, "check": {"type": "string"},
+                "merge": {"type": "boolean"}, "target": {"type": "string"},
+                "require_review": {"type": "boolean"}, "fault": {"type": "string"},
+                "claim_id": {"type": "integer"},
             },
             "required": ["cwd"],
         },
     },
     {
         "name": "summon_capacity",
-        "description": "RAM, accounts, WIP, cost/verified, SQLite safety.",
+        "description": "Capacity",
         "inputSchema": {"type": "object", "properties": {"cwd": {"type": "string"}}},
     },
     {
         "name": "summon_status",
-        "description": "5-line cockpit or task checkpoint.",
+        "description": "Status",
         "inputSchema": {
             "type": "object",
-            "properties": {"cwd": {"type": "string"}, "show": {"type": "integer"}, "full": {"type": "boolean"}},
+            "properties": {"cwd": {"type": "string"}, "show": {"type": "integer"}, "events": {"type": "integer"}, "since": {"type": "integer"}, "full": {"type": "boolean"}},
         },
     },
     {
         "name": "summon_guide",
-        "description": "Load topic card on demand (fleet, accounts, council, adapters).",
+        "description": "Guide",
         "inputSchema": {"type": "object", "properties": {"topic": {"type": "string"}}},
     },
 ]
+
+
+def serialize_rpc(resp: dict[str, Any]) -> str:
+    """Compact wire serializer used by BOTH serve_stdio() and ci_gates.py."""
+    return json.dumps(resp, separators=(",", ":"))
 
 
 def handle_rpc(msg: Any) -> dict[str, Any] | None:
@@ -119,29 +134,43 @@ def handle_rpc(msg: Any) -> dict[str, Any] | None:
                 out = {"ok": False, "summary": f"unknown tool: {name}"}
             return {
                 "jsonrpc": "2.0", "id": mid,
-                "result": {"content": [{"type": "text", "text": json.dumps(out)}], "isError": not out.get("ok", True)},
+                "result": {"content": [{"type": "text", "text": json.dumps(out, separators=(",", ":"))}], "isError": not out.get("ok", True)},
             }
         except Exception as exc:
             return {
                 "jsonrpc": "2.0", "id": mid,
-                "result": {"content": [{"type": "text", "text": json.dumps({"ok": False, "summary": str(exc)[:300]})}], "isError": True},
+                "result": {"content": [{"type": "text", "text": json.dumps({"ok": False, "summary": str(exc)[:300]}, separators=(",", ":"))}], "isError": True},
             }
     return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"unknown method: {method}"}}
 
 
 def serve_stdio() -> int:
-    for line in sys.stdin:
-        s = line.strip()
-        if not s:
-            continue
-        try:
-            req = json.loads(s)
-        except ValueError:
-            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}) + "\n")
+    """Process stdio JSON-RPC concurrently so long runs never block steer/status/stop."""
+    write_lock = threading.Lock()
+
+    def _emit_wire(resp: dict[str, Any] | None) -> None:
+        if resp is None:
+            return
+        line = serialize_rpc(resp) + "\n"
+        with write_lock:
+            sys.stdout.write(line)
             sys.stdout.flush()
-            continue
-        resp = handle_rpc(req)
-        if resp is not None:
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+
+    def _dispatch(req: Any) -> None:
+        _emit_wire(handle_rpc(req))
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for line in sys.stdin:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                req = json.loads(s)
+            except ValueError:
+                _emit_wire({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+                continue
+            if isinstance(req, dict) and req.get("method") == "tools/call":
+                pool.submit(_dispatch, req)
+            else:
+                _emit_wire(handle_rpc(req))
     return 0

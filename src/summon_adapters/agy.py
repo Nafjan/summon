@@ -1,4 +1,4 @@
-"""Antigravity CLI (agy) adapter — NDJSON stdin, live usage JSON, served-vendor guard."""
+"""Antigravity CLI (agy) adapter — `-p=` NDJSON stdin, conversation resume, usage JSON."""
 
 from __future__ import annotations
 
@@ -10,15 +10,8 @@ import time
 from typing import Any
 
 from summon_adapters.base import (
-    AuthStatus,
-    ParsedTurn,
-    QuotaWindow,
-    TurnCommand,
-    TurnRequest,
-    canonical_vendor,
-    parse_iso_ms,
-    truncate_summary,
-    validate_selector,
+    AuthStatus, ParsedTurn, QuotaWindow, StreamEvent, TurnCommand, TurnRequest,
+    canonical_vendor, parse_iso_ms, truncate_summary, validate_resume_ref, validate_selector,
 )
 from summon_core.proc import run_flags
 
@@ -34,26 +27,18 @@ def parse_agy_usage(stdout: str) -> list[QuotaWindow]:
     except ValueError:
         return []
     windows: list[QuotaWindow] = []
-    # Live schema: command.data.groups[].buckets[]
     groups = (((obj.get("command") or {}).get("data") or {}).get("groups")) if isinstance(obj, dict) else None
     if isinstance(groups, list):
         for g in groups:
             gname = str(g.get("name") or "group").lower().split()[0]
             for b in g.get("buckets") or []:
-                if not isinstance(b, dict):
-                    continue
-                frac = b.get("remaining_fraction")
-                rem = round(float(frac) * 100.0, 2) if isinstance(frac, (int, float)) else None
-                if rem is None:
-                    continue
-                win = str(b.get("window") or "unknown")
-                windows.append(QuotaWindow(
-                    kind=f"{gname}:{win}", remaining_pct=rem,
-                    reset_at_ms=parse_iso_ms(b.get("reset_time")),
-                    source="agy_usage_json", observed_at_ms=ts,
-                ))
+                frac = b.get("remaining_fraction") if isinstance(b, dict) else None
+                if isinstance(frac, (int, float)):
+                    windows.append(QuotaWindow(
+                        kind=f"{gname}:{b.get('window') or 'unknown'}", remaining_pct=round(float(frac) * 100.0, 2),
+                        reset_at_ms=parse_iso_ms(b.get("reset_time")), source="agy_usage_json", observed_at_ms=ts,
+                    ))
         return windows
-    # Fallback flat list schema (used in simple mocks)
     items = obj if isinstance(obj, list) else (obj.get("windows") or obj.get("quotas") or [])
     if isinstance(items, list):
         for it in items:
@@ -64,10 +49,8 @@ def parse_agy_usage(stdout: str) -> list[QuotaWindow]:
                 rem = float(it["remaining_fraction"]) * 100.0
             if rem is not None:
                 windows.append(QuotaWindow(
-                    kind=str(it.get("kind") or it.get("window") or "unknown"),
-                    remaining_pct=round(float(rem), 2),
-                    reset_at_ms=parse_iso_ms(it.get("reset_time")),
-                    source="agy_usage_json", observed_at_ms=ts,
+                    kind=str(it.get("kind") or it.get("window") or "unknown"), remaining_pct=round(float(rem), 2),
+                    reset_at_ms=parse_iso_ms(it.get("reset_time")), source="agy_usage_json", observed_at_ms=ts,
                 ))
     return windows
 
@@ -77,6 +60,10 @@ class AgyAdapter:
     supports_read_only = False
     isolation_level = "experimental"
     home_env_var = "USERPROFILE" if os.name == "nt" else "HOME"
+    steer_mode = "next_turn"
+
+    def format_steer_input(self, text: str) -> str:
+        return json.dumps({"event": "user", "message": {"role": "user", "content": text}}) + "\n"
 
     def build_command(self, req: TurnRequest) -> TurnCommand:
         if req.permission == "read-only":
@@ -84,32 +71,61 @@ class AgyAdapter:
         exe = shutil.which("agy") or "agy"
         model = validate_selector(req.model, "model")
         effort = validate_selector(req.effort, "effort")
+        sid = validate_resume_ref(req.resume_ref)
         argv = [
-            exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+            exe, "--input-format", "stream-json", "--output-format", "stream-json",
             "--no-server", "--mode", "auto" if req.permission == "write" else "accept-edits",
         ]
+        if sid:
+            argv.extend(["--conversation", sid])
         if req.permission == "full":
             argv.append("--dangerously-skip-permissions")
         if model:
             argv.extend(["--model", model])
         if effort:
             argv.extend(["--effort", effort])
+        argv.append("-p=")  # Report 2: `-p` before flags eats the next flag; `-p=` reads NDJSON stdin
         env: dict[str, str | None] = {}
         if req.account_home:
             env["HOME"] = req.account_home
             if os.name == "nt":
                 env["USERPROFILE"] = req.account_home
-        ndjson = json.dumps({"role": "user", "content": req.prompt}) + "\n"
-        return TurnCommand(argv=argv, env=env, stdin_text=ndjson)
+        return TurnCommand(argv=argv, env=env, stdin_text=self.format_steer_input(req.prompt), keep_stdin_open=req.live_steer)
+
+    def parse_event(self, line: str) -> StreamEvent | None:
+        s = line.strip()
+        if not s.startswith("{"):
+            return None
+        try:
+            ev = json.loads(s)
+        except ValueError:
+            return None
+        if not isinstance(ev, dict):
+            return None
+        sid = str(ev["conversation_id"]) if isinstance(ev.get("conversation_id"), str) and ev["conversation_id"] else None
+        model = None
+        for k in ("served_model", "canonicalModel", "model"):
+            if isinstance(ev.get(k), str) and ev[k].strip():
+                model = ev[k].strip()
+                break
+        if ev.get("is_error") or ev.get("type") == "error" or str(ev.get("status") or "").upper() in ("ERROR", "INTERRUPTED"):
+            return StreamEvent("error", session_id=sid, model=model, is_error=True, error_kind="interrupted" if "INTERRUPT" in str(ev.get("status") or "").upper() else "provider_error")
+        if isinstance(ev.get("result"), str) or isinstance(ev.get("response"), str):
+            return StreamEvent("result", session_id=sid, model=model, text=str(ev.get("result") or ev.get("response") or ""),
+                               usage=ev["usage"] if isinstance(ev.get("usage"), dict) else {})
+        if isinstance(ev.get("text"), str):
+            return StreamEvent("text", session_id=sid, model=model, text=ev["text"])
+        if sid or model:
+            return StreamEvent("init", session_id=sid, model=model)
+        return StreamEvent("other")
 
     def parse_output(self, stdout: str, stderr: str, exit_code: int) -> ParsedTurn:
         delta_parts: list[str] = []
         final_result: str | None = None
-        served_model: str | None = None
+        served_model = sid = None
         proof = "absent"
         usage: dict[str, Any] = {}
         is_err = exit_code != 0
-
         for line in stdout.splitlines():
             s = line.strip()
             if not s.startswith("{"):
@@ -120,16 +136,15 @@ class AgyAdapter:
                 continue
             if not isinstance(ev, dict):
                 continue
-            # Prefer explicit served_model; take first authoritative model only
+            if not sid and isinstance(ev.get("conversation_id"), str) and ev["conversation_id"]:
+                sid = ev["conversation_id"]
             if ev.get("served_model"):
-                served_model = str(ev["served_model"]).strip()
-                proof = "reported"
+                served_model, proof = str(ev["served_model"]).strip(), "reported"
             elif served_model is None:
                 for key in ("canonicalModel", "model"):
                     val = ev.get(key)
                     if isinstance(val, str) and val.strip():
-                        served_model = val.strip()
-                        proof = "reported"
+                        served_model, proof = val.strip(), "reported"
                         break
             if isinstance(ev.get("result"), str):
                 final_result = ev["result"]
@@ -139,25 +154,18 @@ class AgyAdapter:
                 delta_parts.append(ev["text"])
             if isinstance(ev.get("usage"), dict):
                 usage = ev["usage"]
-            if ev.get("is_error") or ev.get("type") == "error" or str(ev.get("status") or "").upper() == "ERROR":
+            if ev.get("is_error") or ev.get("type") == "error" or str(ev.get("status") or "").upper() in ("ERROR", "INTERRUPTED"):
                 is_err = True
-
         full_text = final_result if final_result is not None else ("".join(delta_parts).strip() or stdout.strip() or stderr.strip())
         err_kind = None
         if is_err:
             low = f"{full_text}\n{stderr}".lower()
-            if "login" in low or "auth" in low or "401" in low:
-                err_kind = "auth_expired"
-            elif "429" in low or "quota" in low:
-                err_kind = "rate_limited"
-            else:
-                err_kind = "provider_error"
-
-        return ParsedTurn(
-            ok=not is_err, text=full_text, summary=truncate_summary(full_text),
-            served_model=served_model, served_vendor=canonical_vendor(served_model),
-            proof=proof, error_kind=err_kind, usage=usage,
-        )
+            err_kind = "auth_expired" if any(k in low for k in ("login", "auth", "401")) else (
+                "rate_limited" if any(k in low for k in ("429", "quota")) else "provider_error"
+            )
+        return ParsedTurn(ok=not is_err, text=full_text, summary=truncate_summary(full_text),
+                          served_model=served_model, served_vendor=canonical_vendor(served_model),
+                          proof=proof, error_kind=err_kind, usage=usage, session_id=sid)
 
     def probe_auth(self, account_home: str | None = None) -> AuthStatus:
         exe = shutil.which("agy")
@@ -169,10 +177,8 @@ class AgyAdapter:
             if os.name == "nt":
                 env["USERPROFILE"] = account_home
         try:
-            p = subprocess.run(
-                [exe, "usage", "--json"], capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=15, env=env, **run_flags(),
-            )
+            p = subprocess.run([exe, "usage", "--json"], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=15, env=env, **run_flags())
             if p.returncode == 0 and '"status":"SUCCESS"' in p.stdout.replace(" ", ""):
                 return AuthStatus("authenticated", "agy usage ok")
             return AuthStatus("unknown", "agy auth unverified")
@@ -189,10 +195,8 @@ class AgyAdapter:
             if os.name == "nt":
                 env["USERPROFILE"] = account_home
         try:
-            p = subprocess.run(
-                [exe, "usage", "--json"], capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=15, env=env, **run_flags(),
-            )
+            p = subprocess.run([exe, "usage", "--json"], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=15, env=env, **run_flags())
             return parse_agy_usage(p.stdout) if p.returncode == 0 else []
         except Exception:
             return []

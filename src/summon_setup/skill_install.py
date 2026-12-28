@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,10 @@ HOST_DIRS = {
 
 
 def _repo_skill_src() -> Path:
-    return Path(__file__).resolve().parents[2] / "skills" / "summon"
+    src = Path(__file__).resolve().parents[2] / "skills" / "summon"
+    if (src / "SKILL.md").exists():
+        return src
+    return Path(sys.prefix) / "share" / "summon"
 
 
 def install_pointer_skill(

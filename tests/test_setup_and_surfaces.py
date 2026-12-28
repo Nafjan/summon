@@ -13,7 +13,7 @@ from summon_setup.accounts import add_account
 from summon_setup.detect import discover_environment
 from summon_setup.installer import build_install_plan
 from summon_surfaces.guide import get_guide
-from summon_surfaces.mcp_server import TOOLS, handle_rpc
+from summon_surfaces.mcp_server import TOOLS, handle_rpc, serialize_rpc
 from summon_surfaces.status_ro import build_server
 
 
@@ -52,9 +52,9 @@ def test_compact_output_and_progressive_guides() -> None:
 
 
 def test_mcp_tools_lean_and_rpc_roundtrip(tmp_path: Path) -> None:
-    raw_bytes = len(json.dumps(TOOLS).encode("utf-8"))
-    assert raw_bytes < 2500, f"MCP tools/list too heavy: {raw_bytes} bytes"
     resp = handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    wire_bytes = len(serialize_rpc(resp).encode("utf-8"))
+    assert wire_bytes < 2500, f"MCP tools/list wire response too heavy: {wire_bytes} bytes"
     assert len(resp["result"]["tools"]) == 7
     call = handle_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                        "params": {"name": "summon_status", "arguments": {"cwd": str(tmp_path)}}})

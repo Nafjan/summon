@@ -1,4 +1,4 @@
-"""Shared adapter protocol, dataclasses, selector validation, and canonical vendor map."""
+"""Shared adapter protocol, dataclasses, selector validation, stream events, and vendor map."""
 
 from __future__ import annotations
 
@@ -20,6 +20,9 @@ class TurnRequest:
     account_alias: str = "default"
     account_home: str | None = None
     policy: dict[str, Any] = field(default_factory=dict)
+    resume_ref: str | None = None
+    resumable: bool = False
+    live_steer: bool = False
 
 
 @dataclass
@@ -27,25 +30,8 @@ class TurnCommand:
     argv: list[str]
     env: dict[str, str | None] = field(default_factory=dict)
     stdin_text: str | None = None
-
-
-@dataclass
-class ParsedTurn:
-    ok: bool
-    text: str
-    summary: str
-    served_model: str | None = None
-    served_vendor: str | None = None
-    proof: str = "absent"  # "reported" | "inferred" | "absent"
-    error_kind: str | None = None
-    usage: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
-class AuthStatus:
-    status: str  # "authenticated" | "expired" | "unauthenticated" | "unknown"
-    detail: str = ""
-    expires_at_ms: int | None = None
+    keep_stdin_open: bool = False
+    transport: str = "cli"  # "cli" | "codex_app_server"
 
 
 @dataclass
@@ -68,6 +54,45 @@ class QuotaWindow:
         }
 
 
+@dataclass
+class StreamEvent:
+    kind: str = "other"  # init|thinking|tool_start|tool_end|text|result|rate_limit|error|control_ack|other
+    session_id: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    tool_name: str | None = None
+    text: str | None = None
+    is_error: bool = False
+    error_kind: str | None = None
+    subtype: str | None = None
+    usage: dict[str, Any] = field(default_factory=dict)
+    rate_limits: list[QuotaWindow] = field(default_factory=list)
+    credential_expires_at_ms: int | None = None
+
+
+@dataclass
+class ParsedTurn:
+    ok: bool
+    text: str
+    summary: str
+    served_model: str | None = None
+    served_vendor: str | None = None
+    proof: str = "absent"  # "reported" | "inferred" | "absent"
+    error_kind: str | None = None
+    usage: dict[str, Any] = field(default_factory=dict)
+    session_id: str | None = None
+    effort_served: str | None = None
+    rate_limits: list[QuotaWindow] = field(default_factory=list)
+    credential_expires_at_ms: int | None = None
+
+
+@dataclass
+class AuthStatus:
+    status: str  # "authenticated" | "expired" | "unauthenticated" | "unknown"
+    detail: str = ""
+    expires_at_ms: int | None = None
+
+
 def validate_selector(value: str | None, label: str = "model") -> str | None:
     """Validate model/effort tokens strictly to prevent .CMD shell metacharacter injection."""
     if value is None or value == "":
@@ -78,6 +103,15 @@ def validate_selector(value: str | None, label: str = "model") -> str | None:
     return s
 
 
+def validate_resume_ref(raw: str | None) -> str | None:
+    """Refuse empty/whitespace session IDs so CLIs never silently open a brand-new session."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("resume_ref must be a non-empty session id")
+    return validate_selector(raw, "resume_ref")
+
+
 def parse_iso_ms(raw: str | None) -> int | None:
     if not raw or not isinstance(raw, str):
         return None
@@ -86,6 +120,14 @@ def parse_iso_ms(raw: str | None) -> int | None:
         return int(dt.timestamp() * 1000)
     except ValueError:
         return None
+
+
+def parse_epoch_or_iso_ms(raw: Any) -> int | None:
+    if isinstance(raw, (int, float)):
+        return int(raw * 1000) if raw < 10_000_000_000 else int(raw)
+    if isinstance(raw, str):
+        return parse_iso_ms(raw)
+    return None
 
 
 def canonical_vendor(model_id: str | None) -> str | None:
@@ -120,6 +162,25 @@ def canonical_vendor(model_id: str | None) -> str | None:
 def truncate_summary(text: str, limit: int = 300) -> str:
     clean = " ".join(str(text).split())
     return clean if len(clean) <= limit else clean[: limit - 1] + "…"
+
+
+def adapter_steer_mode(adapter: Any) -> str:
+    return str(getattr(adapter, "steer_mode", "none") or "none")
+
+
+def adapter_parse_event(adapter: Any, line: str) -> StreamEvent | None:
+    fn = getattr(adapter, "parse_event", None)
+    return fn(line) if callable(fn) else None
+
+
+def adapter_steer_input(adapter: Any, text: str) -> str | None:
+    fn = getattr(adapter, "format_steer_input", None)
+    return fn(text) if callable(fn) else None
+
+
+def adapter_interrupt_input(adapter: Any, req_id: str) -> str | None:
+    fn = getattr(adapter, "format_interrupt_input", None)
+    return fn(req_id) if callable(fn) else None
 
 
 @runtime_checkable

@@ -42,7 +42,10 @@ def test_codex_dual_window_and_inferred_honesty() -> None:
     assert cmd.env["OPENAI_API_KEY"] is None
 
     # No model field in JSONL -> proof stays absent (never fabricated!)
-    jsonl = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}})
+    jsonl = "\n".join([
+        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}),
+        json.dumps({"type": "turn.completed", "usage": {"total_tokens": 5}}),
+    ])
     p = ad.parse_output(jsonl, "", 0)
     assert p.ok and p.proof == "absent" and p.served_model is None
 

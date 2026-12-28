@@ -39,6 +39,7 @@ class OpenAICompatAdapter:
     supports_read_only = True  # text-only: zero filesystem/tool access
     isolation_level = "verified"
     home_env_var = None
+    steer_mode = "none"
 
     def build_command(self, req: TurnRequest) -> TurnCommand:
         base_url = str(req.policy.get("base_url") or os.environ.get("SUMMON_OAI_BASE_URL") or "http://127.0.0.1:11434/v1").rstrip("/")

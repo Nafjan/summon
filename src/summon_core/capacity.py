@@ -88,21 +88,40 @@ def sync_accounts_from_registry(store: Store, registry_path: Path | None = None)
             data = json.loads(raw_path.read_text(encoding="utf-8"))
             accounts = data.get("accounts") if isinstance(data, dict) else {}
             if isinstance(accounts, dict):
-                existing = {a["alias"]: a for a in store.list_accounts()}
                 for alias, info in accounts.items():
                     if not isinstance(info, dict) or not info.get("cli"):
                         continue
                     cli = str(info["cli"])
                     profile = str(info.get("home") or f"default:{cli}")
-                    prev = existing.get(alias)
-                    store.upsert_account(
-                        alias, cli, profile,
-                        slots=int(info.get("slots") or 2),
-                        auth=str(info.get("auth_status") or (prev["auth"] if prev else "unknown")),
-                        auth_expires_ms=info.get("auth_expires_ms") or (prev["auth_expires_ms"] if prev else None),
-                        quota=info.get("quota") if info.get("quota") is not None else (prev["quota"] if prev else []),
-                        policy=info.get("policy") or {},
-                    )
+                    # Read, timestamp-merge, and upsert atomically inside one BEGIN IMMEDIATE tx
+                    with store.tx() as conn:
+                        prev = conn.execute("SELECT auth, auth_expires_ms, quota_json FROM account WHERE alias = ?", (alias,)).fetchone()
+                        prev_q = json.loads(prev["quota_json"]) if (prev and prev["quota_json"]) else []
+                        merged_q: dict[str, dict[str, Any]] = {}
+                        for src_list in (prev_q, info.get("quota") or []):
+                            for w in src_list:
+                                if not isinstance(w, dict):
+                                    continue
+                                k = str(w.get("kind") or "unknown")
+                                old_w = merged_q.get(k)
+                                if old_w is None or int(w.get("observed_at_ms") or 0) >= int(old_w.get("observed_at_ms") or 0):
+                                    merged_q[k] = w
+                        reg_auth = str(info.get("auth_status") or "")
+                        auth_val = reg_auth if reg_auth not in ("", "unknown") else (prev["auth"] if prev else "unknown")
+                        reg_exp = info.get("auth_expires_ms")
+                        prev_exp = prev["auth_expires_ms"] if prev else None
+                        exp_val = max(int(x) for x in (reg_exp, prev_exp) if x is not None) if (reg_exp is not None or prev_exp is not None) else None
+                        conn.execute(
+                            """INSERT INTO account(alias, cli, profile, slots, auth, auth_expires_ms, quota_json, policy_json)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                               ON CONFLICT(alias) DO UPDATE SET
+                                 cli=excluded.cli, profile=excluded.profile, slots=excluded.slots,
+                                 auth=excluded.auth, auth_expires_ms=excluded.auth_expires_ms,
+                                 quota_json=excluded.quota_json, policy_json=excluded.policy_json""",
+                            (alias, cli, profile, max(1, int(info.get("slots") or 2)), auth_val, exp_val,
+                             json.dumps(list(merged_q.values())), json.dumps(info.get("policy") or {})),
+                        )
+                        store.append_event("account.upsert", {"alias": alias, "cli": cli}, conn=conn)
                     synced += 1
         except Exception:
             pass
@@ -206,6 +225,78 @@ def _active_holds(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any]]]:
     return by_target
 
 
+def _task_block_reason(
+    conn: sqlite3.Connection, task: dict[str, Any], *,
+    ram_floor_mb: int = 2048, max_unread_results: int = DEFAULT_MAX_UNREAD,
+    free_ram_mb: int | None = None,
+) -> tuple[str, str] | None:
+    spec = task.get("spec") or {}
+    role = str(spec.get("role") or "maker")
+    if task.get("state") == "cancelled":
+        return ("hold", "task cancelled")
+    for pred in task.get("after") or []:
+        row = conn.execute("SELECT state FROM task WHERE id = ?", (int(pred),)).fetchone()
+        ok_states = ("ready", "done", "unverified") if role in ("synth", "review") else ("ready", "done")
+        if not row or row["state"] not in ok_states:
+            return ("wait", f"blocked_on t-{pred}")
+    if spec.get("safety_stopped"):
+        return ("hold", "MANUAL_REQUIRED: provider safety stop")
+    if task.get("state") == "unknown":
+        return ("hold", "MANUAL_REQUIRED: uncertain remote execution state")
+    if spec.get("requires_paid") and not spec.get("paid_consent"):
+        return ("hold", "MANUAL_REQUIRED: first paid spend requires explicit consent")
+    if role not in ("review", "merge", "synth"):
+        unread_n = conn.execute("SELECT COUNT(*) FROM task WHERE state IN ('ready', 'unverified')").fetchone()[0]
+        running_m = conn.execute(
+            """SELECT COUNT(*) FROM task WHERE state = 'running'
+               AND COALESCE(json_extract(spec_json, '$.role'), 'maker') NOT IN ('review','merge','synth')"""
+        ).fetchone()[0]
+        if int(unread_n) + int(running_m) >= max_unread_results:
+            return ("wait", f"backpressure: unread+reserved={int(unread_n)+int(running_m)}>={max_unread_results}")
+    free = free_ram_mb if free_ram_mb is not None else probe_memory_mb().get("free_mb")
+    if free is not None and free < ram_floor_mb:
+        return ("wait", f"ram below floor ({free}MB < {ram_floor_mb}MB)")
+    return None
+
+
+def _account_ineligible_reason(
+    conn: sqlite3.Connection, acct: dict[str, Any], task: dict[str, Any], holds: dict[str, list[dict[str, Any]]],
+) -> str | None:
+    spec = task.get("spec") or {}
+    alias, cli = acct["alias"], acct["cli"]
+    not_vendor = (spec.get("not_vendor") or "").strip().lower() or None
+    permission = str(spec.get("permission") or ("write" if spec.get("write") else "read-only"))
+    try:
+        ad = get_adapter(cli)
+        if permission == "read-only" and not ad.supports_read_only:
+            return f"{alias}: no_readonly"
+    except KeyError:
+        return f"{alias}: unknown_adapter"
+    if not_vendor and _DEFAULT_CLI_VENDORS.get(cli) == not_vendor:
+        return f"{alias}: excluded_vendor({not_vendor})"
+    acct_holds = holds.get(alias, [])
+    if any(h["kind"] == "safety_hold" for h in acct_holds):
+        return f"{alias}: MANUAL_REQUIRED safety_hold"
+    brakes = [h for h in acct_holds if h["kind"] == "quota_brake"]
+    if brakes:
+        return f"{alias}: quota_brake -> {brakes[0]['substitute_route']}"
+    if any(h["kind"] == "cooldown" for h in acct_holds):
+        return f"{alias}: cooldown"
+    if acct["auth"] in ("expired", "invalid", "unauthenticated"):
+        return f"{alias}: auth_{acct['auth']}"
+    if acct.get("auth_expires_ms") and int(acct["auth_expires_ms"]) <= now_ms():
+        return f"{alias}: auth_expired"
+    live_n = conn.execute("SELECT COUNT(*) FROM attempt WHERE account = ? AND ended IS NULL", (alias,)).fetchone()[0]
+    if int(live_n) >= int(acct["slots"]):
+        return f"{alias}: slots full"
+    reserve_pct = float((acct.get("policy") or {}).get("reserve_percent", 20.0))
+    for win in acct.get("quota") or []:
+        fc = forecast_window(win, reserve_pct=reserve_pct, needed_until_ms=task.get("due"))
+        if fc["status"] in ("below_reserve", "shortfall"):
+            return f"{alias}: {fc['kind']}:{fc['status']}"
+    return None
+
+
 def _evaluate_admit(
     store: Store,
     conn: sqlite3.Connection,
@@ -215,36 +306,11 @@ def _evaluate_admit(
     max_unread_results: int = DEFAULT_MAX_UNREAD,
     free_ram_mb: int | None = None,
 ) -> AdmissionDecision:
+    blocked = _task_block_reason(conn, task, ram_floor_mb=ram_floor_mb, max_unread_results=max_unread_results, free_ram_mb=free_ram_mb)
+    if blocked is not None:
+        return AdmissionDecision(blocked[0], reason=blocked[1])
+
     spec = task.get("spec") or {}
-    role = str(spec.get("role") or "maker")
-    if task.get("state") == "cancelled":
-        return AdmissionDecision("hold", reason="task cancelled")
-    for pred in task.get("after") or []:
-        row = conn.execute("SELECT state FROM task WHERE id = ?", (int(pred),)).fetchone()
-        ok_states = ("ready", "done", "unverified") if role in ("synth", "review") else ("ready", "done")
-        if not row or row["state"] not in ok_states:
-            return AdmissionDecision("wait", reason=f"blocked_on t-{pred}")
-
-    if spec.get("safety_stopped"):
-        return AdmissionDecision("hold", reason="MANUAL_REQUIRED: provider safety stop")
-    if task.get("state") == "unknown":
-        return AdmissionDecision("hold", reason="MANUAL_REQUIRED: uncertain remote execution state")
-    if spec.get("requires_paid") and not spec.get("paid_consent"):
-        return AdmissionDecision("hold", reason="MANUAL_REQUIRED: first paid spend requires explicit consent")
-
-    if role not in ("review", "merge", "synth"):
-        unread_n = conn.execute("SELECT COUNT(*) FROM task WHERE state IN ('ready', 'unverified')").fetchone()[0]
-        running_m = conn.execute(
-            """SELECT COUNT(*) FROM task WHERE state = 'running'
-               AND COALESCE(json_extract(spec_json, '$.role'), 'maker') NOT IN ('review','merge','synth')"""
-        ).fetchone()[0]
-        if int(unread_n) + int(running_m) >= max_unread_results:
-            return AdmissionDecision("wait", reason=f"backpressure: unread+reserved={int(unread_n)+int(running_m)}>={max_unread_results}")
-
-    free = free_ram_mb if free_ram_mb is not None else probe_memory_mb().get("free_mb")
-    if free is not None and free < ram_floor_mb:
-        return AdmissionDecision("wait", reason=f"ram below floor ({free}MB < {ram_floor_mb}MB)")
-
     acct_rows = conn.execute("SELECT * FROM account ORDER BY alias").fetchall()
     if not acct_rows:
         return AdmissionDecision("hold", reason="no configured accounts (run summon setup or accounts add)")
@@ -260,14 +326,20 @@ def _evaluate_admit(
     preferred_cli = spec.get("cli")
     preferred_acct = spec.get("account")
     not_vendor = (spec.get("not_vendor") or "").strip().lower() or None
-    permission = str(spec.get("permission") or ("write" if spec.get("write") else "read-only"))
-    needed_until = task.get("due")
-    fallback_allowed = (not exact_model) and (not side_effects) and (not not_vendor)
+    strict_route = bool(spec.get("strict_route"))
+    fallback_allowed = (not exact_model) and (not side_effects) and (not not_vendor) and (not strict_route)
+
+    # Honor explicit quota_brake substitute_route ahead of generic fallback!
+    substitute_alias: str | None = None
+    if preferred_acct:
+        pbrakes = [h for h in holds.get(preferred_acct, []) if h["kind"] == "quota_brake" and h.get("substitute_route")]
+        if pbrakes:
+            substitute_alias = str(pbrakes[0]["substitute_route"])
 
     ordered = sorted(
         accounts,
         key=lambda a: (
-            0 if (preferred_acct and a["alias"] == preferred_acct) else 1,
+            0 if (preferred_acct and a["alias"] == preferred_acct) else (1 if (substitute_alias and a["alias"] == substitute_alias) else 2),
             0 if (preferred_cli and a["cli"] == preferred_cli) else 1,
             a["alias"],
         ),
@@ -277,69 +349,24 @@ def _evaluate_admit(
     for acct in ordered:
         alias, cli = acct["alias"], acct["cli"]
         is_primary = (not preferred_acct or alias == preferred_acct) and (not preferred_cli or cli == preferred_cli)
-        if not is_primary and not fallback_allowed and not not_vendor:
+        is_sub = bool(substitute_alias and alias == substitute_alias)
+        if not is_primary and not fallback_allowed and not not_vendor and not (is_sub and not strict_route and not exact_model and not side_effects):
             continue
-        if preferred_acct and alias != preferred_acct and not fallback_allowed:
+        if preferred_acct and alias != preferred_acct and not fallback_allowed and not (is_sub and not strict_route and not exact_model and not side_effects):
             continue
-        if preferred_cli and cli != preferred_cli and not fallback_allowed:
+        if preferred_cli and cli != preferred_cli and not fallback_allowed and not (is_sub and not strict_route and not exact_model and not side_effects):
             continue
-
-        # Pre-admission read-only capability & vendor exclusion checks
-        try:
-            ad = get_adapter(cli)
-            if permission == "read-only" and not ad.supports_read_only:
-                reasons.append(f"{alias}: no_readonly")
-                continue
-        except KeyError:
-            reasons.append(f"{alias}: unknown_adapter")
+        inel = _account_ineligible_reason(conn, acct, task, holds)
+        if inel is not None:
+            reasons.append(inel)
             continue
-
-        if not_vendor and _DEFAULT_CLI_VENDORS.get(cli) == not_vendor:
-            reasons.append(f"{alias}: excluded_vendor({not_vendor})")
-            continue
-
-        acct_holds = holds.get(alias, [])
-        if any(h["kind"] == "safety_hold" for h in acct_holds):
-            reasons.append(f"{alias}: MANUAL_REQUIRED safety_hold")
-            continue
-        brakes = [h for h in acct_holds if h["kind"] == "quota_brake"]
-        if brakes:
-            reasons.append(f"{alias}: quota_brake -> {brakes[0]['substitute_route']}")
-            continue
-        if any(h["kind"] == "cooldown" for h in acct_holds):
-            reasons.append(f"{alias}: cooldown")
-            continue
-
-        if acct["auth"] in ("expired", "invalid", "unauthenticated"):
-            reasons.append(f"{alias}: auth_{acct['auth']}")
-            continue
-        if acct.get("auth_expires_ms") and int(acct["auth_expires_ms"]) <= now_ms():
-            reasons.append(f"{alias}: auth_expired")
-            continue
-
-        live_n = conn.execute("SELECT COUNT(*) FROM attempt WHERE account = ? AND ended IS NULL", (alias,)).fetchone()[0]
-        if int(live_n) >= int(acct["slots"]):
-            reasons.append(f"{alias}: slots full")
-            continue
-
-        reserve_pct = float((acct.get("policy") or {}).get("reserve_percent", 20.0))
-        blocked = None
-        for win in acct.get("quota") or []:
-            fc = forecast_window(win, reserve_pct=reserve_pct, needed_until_ms=needed_until)
-            if fc["status"] in ("below_reserve", "shortfall"):
-                blocked = f"{fc['kind']}:{fc['status']}"
-                break
-        if blocked:
-            reasons.append(f"{alias}: {blocked}")
-            continue
-
         return AdmissionDecision(
             action="admit", account=alias, cli=cli,
-            reason="admitted" if is_primary else f"auto_fallback from {preferred_acct or preferred_cli}",
+            reason="admitted" if is_primary else (f"quota_brake substitute for {preferred_acct}" if is_sub else f"auto_fallback from {preferred_acct or preferred_cli}"),
             fallback_used=not is_primary,
         )
 
-    if exact_model or side_effects or not_vendor:
+    if exact_model or side_effects or not_vendor or strict_route:
         return AdmissionDecision("hold", reason=f"strict constraint unsatisfied ({'; '.join(reasons[:3]) or 'no matching route'})")
     if reasons and all(("slots full" in r or "cooldown" in r) for r in reasons):
         return AdmissionDecision("wait", reason="; ".join(reasons[:3]))
@@ -385,6 +412,12 @@ def admit_and_reserve(
             (int(task_id), decision.account, task["spec"].get("model"), supervisor, now_ms()),
         )
         attempt_id = int(cur.lastrowid)
+        # Consume one-time paid approval atomically upon reservation (Seat 3 High #10)
+        if task["spec"].get("paid_consent_once"):
+            new_spec = dict(task["spec"])
+            new_spec.pop("paid_consent", None)
+            new_spec.pop("paid_consent_once", None)
+            conn.execute("UPDATE task SET spec_json = ? WHERE id = ?", (json.dumps(new_spec), int(task_id)))
         fence = None
         if lease_resource:
             fence = acquire_lease(store, lease_resource, attempt_id, conn=conn)
@@ -536,3 +569,72 @@ def inspect_account_model_state(account: dict[str, Any]) -> dict[str, Any]:
         "cli_default_source": dm["source"],
         "model_warnings": warnings,
     }
+
+
+def release_hold(store: Store, hold_id: int) -> bool:
+    """Deactivate a quota_brake, safety_hold, or cooldown row."""
+    with store.tx() as conn:
+        cur = conn.execute("UPDATE hold SET active = 0 WHERE id = ? AND active = 1", (int(hold_id),))
+        if cur.rowcount == 1:
+            store.append_event("hold.released", {"hold_id": int(hold_id)}, conn=conn)
+            return True
+        return False
+
+
+def persist_observed_account_state(
+    store: Store, alias: str, *, rate_limits: list[dict[str, Any]] | None = None,
+    auth_expires_ms: int | None = None,
+) -> None:
+    """Merge live rate_limit_event windows by observed_at_ms & auth expiry inside one tx."""
+    with store.tx() as conn:
+        row = conn.execute("SELECT quota_json, auth_expires_ms FROM account WHERE alias = ?", (alias,)).fetchone()
+        if not row:
+            return
+        merged = {str(w.get("kind") or "unknown"): w for w in json.loads(row["quota_json"] or "[]") if isinstance(w, dict)}
+        for w in rate_limits or []:
+            if not isinstance(w, dict):
+                continue
+            k = str(w.get("kind") or "unknown")
+            old = merged.get(k)
+            if old is None or int(w.get("observed_at_ms") or 0) >= int(old.get("observed_at_ms") or 0):
+                merged[k] = w
+        old_exp = row["auth_expires_ms"]
+        new_exp = max(int(x) for x in (old_exp, auth_expires_ms) if x is not None) if (old_exp is not None or auth_expires_ms is not None) else None
+        conn.execute(
+            "UPDATE account SET quota_json = ?, auth_expires_ms = ? WHERE alias = ?",
+            (json.dumps(list(merged.values())), new_exp, alias),
+        )
+
+
+def count_eligible_accounts(store: Store, task: dict[str, Any]) -> int:
+    """Count accounts currently permitted to run this task using shared admission predicates."""
+    if _task_block_reason(store._conn, task) is not None:
+        return 0
+    spec = task.get("spec") or {}
+    preferred_cli = spec.get("cli")
+    preferred_acct = spec.get("account")
+    exact_model = bool(spec.get("exact_model"))
+    side_effects = bool(spec.get("side_effects"))
+    not_vendor = (spec.get("not_vendor") or "").strip().lower() or None
+    strict_route = bool(spec.get("strict_route"))
+    fallback_allowed = (not exact_model) and (not side_effects) and (not not_vendor) and (not strict_route)
+    holds = _active_holds(store._conn)
+    substitute_alias: str | None = None
+    if preferred_acct:
+        pbrakes = [h for h in holds.get(preferred_acct, []) if h["kind"] == "quota_brake" and h.get("substitute_route")]
+        if pbrakes:
+            substitute_alias = str(pbrakes[0]["substitute_route"])
+    count = 0
+    for acct in store.list_accounts():
+        alias, cli = acct["alias"], acct["cli"]
+        is_primary = (not preferred_acct or alias == preferred_acct) and (not preferred_cli or cli == preferred_cli)
+        is_sub = bool(substitute_alias and alias == substitute_alias)
+        if not is_primary and not fallback_allowed and not not_vendor and not (is_sub and not strict_route and not exact_model and not side_effects):
+            continue
+        if preferred_acct and alias != preferred_acct and not fallback_allowed and not (is_sub and not strict_route and not exact_model and not side_effects):
+            continue
+        if preferred_cli and cli != preferred_cli and not fallback_allowed and not (is_sub and not strict_route and not exact_model and not side_effects):
+            continue
+        if _account_ineligible_reason(store._conn, acct, task, holds) is None:
+            count += 1
+    return count

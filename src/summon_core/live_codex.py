@@ -1,0 +1,460 @@
+"""Codex app-server live JSON-RPC turn runner (non-blocking writer, strict correlation)."""
+
+from __future__ import annotations
+
+import json
+import queue
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from summon_adapters.base import TurnCommand, TurnRequest, canonical_vendor, truncate_summary
+from summon_core.lease import acquire_lease
+from summon_core.liveness import LivenessTracker
+from summon_core.proc import close_job, spawn_contained, stop_tree
+from summon_core.store import Store, now_ms
+
+_OK_TERMINAL = frozenset({"completed", "succeeded", "success"})
+
+
+def run_codex_app_server_turn(
+    store: Store,
+    task_id: int,
+    attempt_id: int,
+    cmd: TurnCommand,
+    req: TurnRequest,
+    cwd: Path,
+    log_path: Path,
+    env: dict[str, str | None],
+    *,
+    wall_timeout_s: float = 1800.0,
+    silence_timeout_s: float = 900.0,
+    memory_limit_mb: int | None = None,
+    exact_model: bool = False,
+) -> dict[str, Any]:
+    """Run one live Codex app-server turn with ordered non-blocking writes & tree kill."""
+    cp = None
+    log_lock = threading.Lock()
+    lines_q: queue.Queue[str | None] = queue.Queue()
+    write_q: queue.Queue[tuple[bytes, int | None] | None] = queue.Queue()
+    failed_steer_q: queue.Queue[tuple[int, str]] = queue.Queue()
+    write_failed = threading.Event()
+    t_in: threading.Thread | None = None
+    tracker = LivenessTracker(
+        startup_timeout_s=min(120.0, wall_timeout_s),
+        silence_timeout_s=silence_timeout_s,
+        wall_timeout_s=wall_timeout_s,
+    )
+    log_fh = log_path.open("wb")
+    stderr_buf: list[str] = []
+
+    def _log(tag: str, text: str) -> None:
+        with log_lock:
+            log_fh.write(f"[{tag}] {text}\n".replace("\r\n", "\n").encode("utf-8", errors="replace"))
+            log_fh.flush()
+
+    def _read_stdout() -> None:
+        assert cp and cp.proc.stdout
+        try:
+            for raw in iter(cp.proc.stdout.readline, b""):
+                txt = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                tracker.mark_output()
+                _log("OUT", txt)
+                lines_q.put(txt)
+        except Exception:
+            pass
+        finally:
+            lines_q.put(None)
+
+    def _read_stderr() -> None:
+        assert cp and cp.proc.stderr
+        try:
+            for raw in iter(cp.proc.stderr.readline, b""):
+                txt = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                tracker.mark_output()
+                stderr_buf.append(txt)
+                _log("ERR", txt)
+        except Exception:
+            pass
+
+    def _writer_loop() -> None:
+        assert cp and cp.proc.stdin
+        try:
+            while True:
+                item = write_q.get()
+                if item is None:
+                    break
+                data, steer_cid = item
+                if write_failed.is_set():
+                    if steer_cid is not None:
+                        failed_steer_q.put((steer_cid, "stdin pipe closed"))
+                    continue
+                try:
+                    cp.proc.stdin.write(data)
+                    cp.proc.stdin.flush()
+                except OSError as exc:
+                    write_failed.set()
+                    if steer_cid is not None:
+                        failed_steer_q.put((steer_cid, f"stdin write failed: {exc}"))
+        finally:
+            try:
+                cp.proc.stdin.close()
+            except Exception:
+                pass
+
+    def _send(obj: dict[str, Any], *, steer_cid: int | None = None) -> bool:
+        if write_failed.is_set() or not cp or not cp.proc.stdin:
+            return False
+        write_q.put(((json.dumps(obj) + "\n").encode("utf-8"), steer_cid))
+        return True
+
+    next_id = 1
+    pending_steer: dict[int, int] = {}
+    pending_steer_meta: dict[int, tuple[str, str]] = {}
+    dispatched_ctrl_ids: set[int] = set()
+
+    def _refuse_and_forward_steer(cid: int, reason: str) -> None:
+        meta = pending_steer_meta.pop(cid, None)
+        with store.tx() as conn:
+            ts = now_ms()
+            conn.execute(
+                "UPDATE control SET status = 'refused', reason = ?, handled = ? WHERE id = ?",
+                (reason[:200], ts, cid),
+            )
+            if meta and str(meta[1] or "").strip():
+                conn.execute(
+                    "INSERT INTO message(sender, recipient, body, sent) VALUES (?, ?, ?, ?)",
+                    (str(meta[0] or "operator"), int(task_id), str(meta[1]).strip()[:500], ts),
+                )
+            store.append_event("control.handled", {"control_id": cid, "status": "refused"}, task_id=int(task_id), conn=conn)
+
+    def _drain_failed_steers() -> None:
+        while True:
+            try:
+                fcid, frsn = failed_steer_q.get_nowait()
+            except queue.Empty:
+                return
+            for rid_k in [k for k, v in pending_steer.items() if v == fcid]:
+                pending_steer.pop(rid_k, None)
+            _refuse_and_forward_steer(fcid, f"{frsn}; forwarded to next-turn mail")
+    thread_id: str | None = None
+    active_turn_id: str | None = None
+    turn_started_ack = False
+    served_model: str | None = None
+    effort_served: str | None = None
+    # Per-item message accumulation (fixes multi/mixed delta+completed drops)
+    item_order: list[str] = []
+    item_deltas: dict[str, list[str]] = {}
+    item_completed: dict[str, str] = {}
+    anon_seq = 0
+    usage: dict[str, Any] = {}
+    error_kind: str | None = None
+    err_msg = ""
+    turn_done = False
+    ok = False
+    last_db_ts = 0.0
+
+    def _wait_rpc(target_id: int, timeout_s: float = 15.0) -> dict[str, Any] | None:
+        deadline = time.monotonic() + timeout_s
+        while (rem := deadline - time.monotonic()) > 0:
+            try:
+                ln = lines_q.get(timeout=min(0.1, rem))
+            except queue.Empty:
+                continue
+            if ln is None:
+                return None
+            if not ln.lstrip().startswith("{"):
+                continue
+            try:
+                msg = json.loads(ln)
+            except ValueError:
+                continue
+            if isinstance(msg, dict) and msg.get("id") == target_id:
+                return msg
+        return None
+
+    try:
+        cp = spawn_contained(cmd.argv, cwd=str(cwd), env=env, stdin_pipe=True, memory_limit_mb=memory_limit_mb)
+        with store.tx() as conn:
+            conn.execute("UPDATE attempt SET pid = ?, birth = ? WHERE id = ?", (cp.pid, cp.birth, attempt_id))
+
+        threading.Thread(target=_read_stdout, daemon=True).start()
+        threading.Thread(target=_read_stderr, daemon=True).start()
+        t_in = threading.Thread(target=_writer_loop, daemon=True)
+        t_in.start()
+
+        _send({"jsonrpc": "2.0", "id": next_id, "method": "initialize", "params": {"clientInfo": {"name": "summon", "version": "4.0"}}})
+        init_resp = _wait_rpc(next_id, 15.0)
+        next_id += 1
+        if not init_resp or "error" in init_resp:
+            return {"ok": False, "attempt_id": attempt_id, "error_kind": "provider_error",
+                    "summary": "codex app-server initialize failed", "log_path": str(log_path),
+                    "served_model": None, "served_vendor": None, "proof": "absent"}
+        _send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+
+        sandbox = "read-only" if req.permission == "read-only" else "workspace-write"
+        t_params: dict[str, Any] = {"cwd": str(cwd), "approvalPolicy": "never", "sandbox": sandbox}
+        if req.model:
+            t_params["model"] = req.model
+        if req.resume_ref:
+            t_params["threadId"] = req.resume_ref
+            method = "thread/resume"
+        else:
+            method = "thread/start"
+        _send({"jsonrpc": "2.0", "id": next_id, "method": method, "params": t_params})
+        t_resp = _wait_rpc(next_id, 15.0)
+        next_id += 1
+        if not t_resp or "error" in t_resp or not isinstance(t_resp.get("result"), dict):
+            emsg = str((t_resp or {}).get("error") or f"{method} failed")
+            return {"ok": False, "attempt_id": attempt_id, "error_kind": "provider_error",
+                    "summary": truncate_summary(emsg), "log_path": str(log_path),
+                    "served_model": None, "served_vendor": None, "proof": "absent"}
+        res_obj = t_resp["result"]
+        thread_obj = res_obj.get("thread") if isinstance(res_obj.get("thread"), dict) else res_obj
+        thread_id = str(thread_obj.get("id") or thread_obj.get("threadId") or "") or None
+        if req.resume_ref and thread_id != req.resume_ref:
+            return {"ok": False, "attempt_id": attempt_id, "error_kind": "resume_session_mismatch",
+                    "summary": f"resume mismatch: asked={req.resume_ref!r} got={thread_id!r}",
+                    "log_path": str(log_path), "served_model": None, "served_vendor": None, "proof": "absent"}
+        if isinstance(res_obj.get("model"), str):
+            served_model = res_obj["model"]
+        if exact_model and req.model and served_model and served_model != req.model:
+            return {"ok": False, "attempt_id": attempt_id, "error_kind": "first_event_model_mismatch",
+                    "summary": f"first-event model mismatch: asked={req.model!r} got={served_model!r}",
+                    "log_path": str(log_path), "served_model": served_model,
+                    "served_vendor": canonical_vendor(served_model), "proof": "reported", "session_id": thread_id}
+
+        if thread_id and not req.resume_ref:
+            if acquire_lease(store, f"session:codex:{thread_id}", attempt_id) is None:
+                return {"ok": False, "attempt_id": attempt_id, "error_kind": "session_busy",
+                        "summary": f"session codex:{thread_id} locked by another attempt",
+                        "log_path": str(log_path), "served_model": served_model,
+                        "served_vendor": canonical_vendor(served_model), "proof": "reported" if served_model else "absent"}
+        store.update_attempt_live(attempt_id, phase="thinking", last_event_at=now_ms(), resume_ref=thread_id, served=served_model)
+
+        turn_params: dict[str, Any] = {"threadId": thread_id, "input": [{"type": "text", "text": req.prompt}]}
+        if req.model:
+            turn_params["model"] = req.model
+        if req.effort:
+            turn_params["effort"] = req.effort
+        turn_start_id = next_id
+        next_id += 1
+        _send({"jsonrpc": "2.0", "id": turn_start_id, "method": "turn/start", "params": turn_params})
+
+        interrupt_deadline: float | None = None
+        early_notifs: list[tuple[str, dict[str, Any]]] = []
+
+        def _handle_notif(method: str, params: dict[str, Any]) -> None:
+            nonlocal turn_done, ok, error_kind, err_msg, served_model, effort_served, usage, anon_seq, last_db_ts
+            if not active_turn_id:
+                return
+            if method == "turn/started":
+                t_obj = params.get("turn") if isinstance(params.get("turn"), dict) else params
+                ev_tid_started = str(t_obj.get("id") or params.get("turnId") or "") or None
+                if ev_tid_started != active_turn_id:
+                    return
+                store.update_attempt_live(attempt_id, phase="thinking", last_event_at=now_ms())
+                return
+            ev_turn = params.get("turnId") or (params.get("turn", {}).get("id") if isinstance(params.get("turn"), dict) else None)
+            if not ev_turn or str(ev_turn) != active_turn_id:
+                return
+
+            if method == "item/started":
+                it = params.get("item") if isinstance(params.get("item"), dict) else {}
+                tname = str(it.get("type") or "tool")
+                if tname not in ("agentMessage", "agent_message", "reasoning"):
+                    tracker.mark_tool_start(tname, tool_id=str(it.get("id") or "") or None)
+                    store.update_attempt_live(attempt_id, phase="tool", tool=tracker.open_tool, last_event_at=now_ms())
+            elif method == "item/completed":
+                it = params.get("item") if isinstance(params.get("item"), dict) else {}
+                itype = str(it.get("type") or "")
+                iid = str(it.get("id") or "")
+                if itype in ("agentMessage", "agent_message") and isinstance(it.get("text"), str):
+                    if not iid:
+                        anon_seq += 1
+                        iid = f"_anon_{anon_seq}"
+                    if iid not in item_order:
+                        item_order.append(iid)
+                    item_completed[iid] = it["text"]
+                elif itype != "reasoning":
+                    tracker.mark_tool_end(tool_id=iid or None, name=itype or None)
+                    store.update_attempt_live(attempt_id, phase="tool" if tracker.open_tools else "thinking",
+                                              tool=tracker.open_tool, last_event_at=now_ms())
+            elif method == "item/agentMessage/delta" and isinstance(params.get("delta"), str):
+                iid = str(params.get("itemId") or params.get("item_id") or "_delta_default")
+                if iid not in item_order:
+                    item_order.append(iid)
+                item_deltas.setdefault(iid, []).append(params["delta"])
+            elif method == "thread/tokenUsage/updated" and isinstance(params.get("tokenUsage"), dict):
+                usage = params["tokenUsage"]
+            elif method == "turn/completed":
+                t_obj = params.get("turn") if isinstance(params.get("turn"), dict) else params
+                status = str(t_obj.get("status") or "").strip().lower()
+                if isinstance(t_obj.get("model"), str):
+                    served_model = t_obj["model"]
+                if isinstance(t_obj.get("effort"), str):
+                    effort_served = t_obj["effort"]
+                if isinstance(t_obj.get("usage"), dict):
+                    usage = t_obj["usage"]
+                if status in _OK_TERMINAL:
+                    ok = error_kind is None
+                elif status == "interrupted":
+                    error_kind = error_kind or "interrupted_by_operator"
+                    ok = False
+                elif status == "failed":
+                    err_obj = t_obj.get("error")
+                    err_msg = str(err_obj.get("message") if isinstance(err_obj, dict) else (err_obj or "failed"))
+                    error_kind = error_kind or "provider_error"
+                    ok = False
+                else:
+                    error_kind = error_kind or "unknown_terminal_status"
+                    err_msg = f"unexpected turn status: {status!r}"
+                    ok = False
+                turn_done = True
+
+            if (time.monotonic() - last_db_ts) >= 1.0:
+                last_db_ts = time.monotonic()
+                store.update_attempt_live(attempt_id, last_event_at=now_ms())
+
+        while not turn_done:
+            _drain_failed_steers()
+            for ctrl in store.poll_pending_controls(task_id, attempt_id):
+                cid = int(ctrl["id"])
+                if cid in dispatched_ctrl_ids:
+                    continue
+                kind = ctrl["kind"]
+                if kind == "steer":
+                    if not turn_started_ack and interrupt_deadline is None:
+                        continue
+                    if not active_turn_id or interrupt_deadline is not None:
+                        dispatched_ctrl_ids.add(cid)
+                        store.mark_control(cid, "refused", "no active turn to steer")
+                    else:
+                        rid = next_id
+                        next_id += 1
+                        dispatched_ctrl_ids.add(cid)
+                        pending_steer_meta[cid] = (str(ctrl.get("sender") or "operator"), str(ctrl["body"]))
+                        if _send({
+                            "jsonrpc": "2.0", "id": rid, "method": "turn/steer",
+                            "params": {"threadId": thread_id, "expectedTurnId": active_turn_id,
+                                       "input": [{"type": "text", "text": str(ctrl["body"])}]},
+                        }, steer_cid=cid):
+                            pending_steer[rid] = cid
+                        else:
+                            _refuse_and_forward_steer(cid, "stdin closed; forwarded to next-turn mail")
+                elif kind in ("interrupt", "cancel"):
+                    dispatched_ctrl_ids.add(cid)
+                    store.update_attempt_live(attempt_id, phase="stopping", last_event_at=now_ms())
+                    if active_turn_id and thread_id:
+                        _send({"jsonrpc": "2.0", "id": next_id, "method": "turn/interrupt",
+                               "params": {"threadId": thread_id, "turnId": active_turn_id}})
+                        next_id += 1
+                    store.mark_control(cid, "applied", f"{kind} dispatched")
+                    error_kind = "cancelled_by_operator" if kind == "cancel" else "interrupted_by_operator"
+                    interrupt_deadline = time.monotonic() + 1.5
+
+            if interrupt_deadline is not None and time.monotonic() >= interrupt_deadline:
+                break
+            timeout_reason = tracker.check()
+            if timeout_reason is not None:
+                error_kind = timeout_reason
+                break
+
+            try:
+                ln = lines_q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if ln is None:
+                break
+            if not ln.lstrip().startswith("{"):
+                continue
+            try:
+                msg = json.loads(ln)
+            except ValueError:
+                continue
+            if not isinstance(msg, dict):
+                continue
+
+            if "id" in msg and "method" not in msg:
+                rid = msg.get("id")
+                if rid == turn_start_id and isinstance(msg.get("result"), dict):
+                    t_obj = msg["result"].get("turn") if isinstance(msg["result"].get("turn"), dict) else msg["result"]
+                    active_turn_id = str(t_obj.get("id") or "") or None
+                    if not active_turn_id:
+                        err_msg = "turn/start response missing turn id"
+                        error_kind = "provider_error"
+                        break
+                    turn_started_ack = True
+                    if exact_model and req.model and isinstance(t_obj.get("model"), str) and t_obj["model"] != req.model:
+                        error_kind = "first_event_model_mismatch"
+                        served_model = t_obj["model"]
+                        break
+                    for m0, p0 in early_notifs:
+                        _handle_notif(m0, p0)
+                        if turn_done:
+                            break
+                    early_notifs.clear()
+                elif rid in pending_steer:
+                    cid = pending_steer.pop(rid)
+                    pending_steer_meta.pop(cid, None)
+                    if "error" in msg:
+                        emsg = str((msg["error"] or {}).get("message") if isinstance(msg["error"], dict) else msg["error"])
+                        store.mark_control(cid, "refused", emsg[:200])
+                    else:
+                        store.mark_control(cid, "joined", "turn/steer accepted")
+                elif rid == turn_start_id and "error" in msg:
+                    err_msg = str((msg["error"] or {}).get("message") if isinstance(msg["error"], dict) else msg["error"])
+                    error_kind = "provider_error"
+                    break
+                continue
+
+            method = str(msg.get("method") or "")
+            params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+            # Strict thread/turn correlation (Seat 2 High #12)
+            ev_tid = params.get("threadId")
+            if ev_tid is not None and thread_id and str(ev_tid) != thread_id:
+                continue
+            if not turn_started_ack:
+                if len(early_notifs) < 256:
+                    early_notifs.append((method, params))
+                continue
+            _handle_notif(method, params)
+
+        write_q.put(None)
+        if t_in is not None:
+            t_in.join(timeout=1.0)
+        _drain_failed_steers()
+        for cid in list(pending_steer.values()):
+            _refuse_and_forward_steer(cid, "turn ended before steer reply; forwarded to next-turn mail")
+        pending_steer.clear()
+    except Exception as exc:
+        error_kind = "spawn_failed"
+        err_msg = str(exc)[:180]
+    finally:
+        write_q.put(None)
+        if t_in is not None:
+            t_in.join(timeout=1.0)
+        _drain_failed_steers()
+        for cid in list(pending_steer.values()):
+            _refuse_and_forward_steer(cid, "turn ended before steer reply; forwarded to next-turn mail")
+        pending_steer.clear()
+        if cp is not None:
+            stop_tree(cp, grace_s=1.0)
+            close_job(cp)
+        try:
+            log_fh.close()
+        except OSError:
+            pass
+        store.expire_attempt_controls(attempt_id, forward_steers_to_mail=True)
+
+    joined = [item_completed[i] if i in item_completed else "".join(item_deltas.get(i, [])) for i in item_order]
+    full_text = "\n".join(s for s in joined if s).strip() or err_msg or "\n".join(stderr_buf[-5:])
+    exit_code = 0 if ok else 1
+    return {
+        "ok": ok, "attempt_id": attempt_id, "exit_code": exit_code,
+        "error_kind": error_kind, "summary": truncate_summary(full_text or (error_kind or "stopped")),
+        "full_text": full_text, "served_model": served_model,
+        "served_vendor": canonical_vendor(served_model), "proof": "reported" if served_model else "absent",
+        "usage": usage, "log_path": str(log_path), "session_id": thread_id, "effort_served": effort_served,
+    }

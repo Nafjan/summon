@@ -5,7 +5,7 @@ Same 6 verbs scale from 1 agent to multi-stream waves.
 ## Build + Independent Review (exact commit, no prose story)
 ```bash
 summon task add build --write --check "pytest -q" --prompt-file build.md
-summon task add review --after 1 --not-vendor anthropic --prompt-file review.md
+summon task add review --role review --after 1 --not-vendor anthropic --prompt-file review.md
 summon run --all --max 8
 ```
 

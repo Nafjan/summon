@@ -12,10 +12,12 @@ from summon_adapters.base import (
     AuthStatus,
     ParsedTurn,
     QuotaWindow,
+    StreamEvent,
     TurnCommand,
     TurnRequest,
     canonical_vendor,
     truncate_summary,
+    validate_resume_ref,
     validate_selector,
 )
 from summon_core.proc import run_flags
@@ -26,13 +28,17 @@ class KimiAdapter:
     supports_read_only = False  # --plan is advisory, not an OS-enforced sandbox
     isolation_level = "experimental"
     home_env_var = "KIMI_SHARE_DIR"
+    steer_mode = "stop_resume"
 
     def build_command(self, req: TurnRequest) -> TurnCommand:
         if req.permission == "read-only":
             raise ValueError("kimi has no enforced read-only sandbox; use --write in isolated worktree")
         exe = shutil.which("kimi") or "kimi"
         model = validate_selector(req.model, "model")
+        sid = validate_resume_ref(req.resume_ref)
         argv = [exe, "--output-format", "stream-json"]
+        if sid:
+            argv.extend(["-S", sid])
         if req.permission == "write":
             argv.append("-y")
         elif req.permission == "full":
@@ -45,9 +51,32 @@ class KimiAdapter:
         env[self.home_env_var] = req.account_home if req.account_home else None
         return TurnCommand(argv=argv, env=env, stdin_text=req.prompt)
 
+    def parse_event(self, line: str) -> StreamEvent | None:
+        s = line.strip()
+        if not s.startswith("{"):
+            return None
+        try:
+            ev = json.loads(s)
+        except ValueError:
+            return None
+        if not isinstance(ev, dict):
+            return None
+        sid = str(ev["session_id"]) if isinstance(ev.get("session_id"), str) and ev["session_id"] else None
+        model = ev.get("model").strip() if isinstance(ev.get("model"), str) and ev["model"].strip() else None
+        if ev.get("is_error") or ev.get("type") == "error":
+            return StreamEvent("error", session_id=sid, model=model, is_error=True, error_kind="provider_error")
+        if isinstance(ev.get("result"), str):
+            return StreamEvent("result", session_id=sid, model=model, text=ev["result"])
+        if isinstance(ev.get("text"), str):
+            return StreamEvent("text", session_id=sid, model=model, text=ev["text"])
+        if sid or model:
+            return StreamEvent("init", session_id=sid, model=model)
+        return StreamEvent("other")
+
     def parse_output(self, stdout: str, stderr: str, exit_code: int) -> ParsedTurn:
         parts: list[str] = []
         served_model: str | None = None
+        sid: str | None = None
         proof = "absent"
         usage: dict[str, Any] = {}
         is_err = exit_code != 0
@@ -62,6 +91,8 @@ class KimiAdapter:
                 continue
             if not isinstance(ev, dict):
                 continue
+            if isinstance(ev.get("session_id"), str) and ev["session_id"]:
+                sid = ev["session_id"]
             if isinstance(ev.get("model"), str) and ev["model"].strip():
                 served_model = ev["model"].strip()
                 proof = "reported"
@@ -87,7 +118,7 @@ class KimiAdapter:
         return ParsedTurn(
             ok=not is_err, text=full_text, summary=truncate_summary(full_text),
             served_model=served_model, served_vendor=canonical_vendor(served_model),
-            proof=proof, error_kind=err_kind, usage=usage,
+            proof=proof, error_kind=err_kind, usage=usage, session_id=sid,
         )
 
     def probe_auth(self, account_home: str | None = None) -> AuthStatus:

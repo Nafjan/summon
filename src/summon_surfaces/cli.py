@@ -5,19 +5,55 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 from summon_core import __version__
-from summon_core.contract import default_state_root, dispatch_verb
-from summon_setup.accounts import add_account, check_accounts
+from summon_core.contract import default_state_root, dispatch_verb, open_store
+from summon_setup.accounts import add_account, check_accounts, load_accounts
 from summon_setup.advisor import advise
+from summon_setup.canary import run_cli_canary
 from summon_setup.detect import discover_environment
 from summon_setup.installer import install_cli
 from summon_setup.skill_install import install_pointer_skill
 from summon_surfaces.guide import get_guide
 from summon_surfaces.mcp_server import serve_stdio
 from summon_surfaces.status_ro import serve_readonly
+
+
+def _watch_task(state_root: Path, task_id: int) -> int:
+    with open_store(state_root, read_only=True) as st:
+        att = st.query_one("SELECT id, ended FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1", (int(task_id),))
+    if not att:
+        print(f"no attempt log for t-{task_id}")
+        return 1
+    log_path = state_root / "logs" / f"attempt-{att['id']}.log"
+    pos = 0
+    try:
+        while True:
+            if log_path.exists():
+                with log_path.open("rb") as fh:
+                    fh.seek(pos)
+                    data = fh.read()
+                    if data:
+                        sys.stdout.write(data.decode("utf-8", errors="replace"))
+                        sys.stdout.flush()
+                        pos += len(data)
+            with open_store(state_root, read_only=True) as st:
+                cur = st.query_one("SELECT ended FROM attempt WHERE id = ?", (int(att["id"]),))
+            if cur and cur["ended"] is not None:
+                if log_path.exists():
+                    with log_path.open("rb") as fh:
+                        fh.seek(pos)
+                        rest = fh.read()
+                        if rest:
+                            sys.stdout.write(rest.decode("utf-8", errors="replace"))
+                            sys.stdout.flush()
+                return 0
+            time.sleep(0.25)
+    except KeyboardInterrupt:
+        return 0
 
 
 def _read_prompt(prompt: str | None, prompt_file: str | None, use_stdin: bool) -> str:
@@ -37,8 +73,18 @@ def _emit(payload: dict[str, Any], as_json: bool, *, full: bool = False) -> int:
         print(payload["output"])
     elif payload.get("verb") == "status" and isinstance(payload.get("lines"), list):
         print("\n".join(payload["lines"]))
+        if isinstance(payload.get("tasks"), list) and payload["tasks"]:
+            for t in payload["tasks"]:
+                acts = ",".join(t.get("next_actions") or [])
+                print(f"  {t['id']} [{t['phase']}] mode={t.get('steer_mode','none')} elig={t.get('eligible_accounts','-')} dirty={t.get('dirty_files',0)} next=[{acts}]")
+        if isinstance(payload.get("events"), list) and payload["events"]:
+            for e in payload["events"]:
+                print(f"  ev#{e['seq']} {e['kind']} {json.dumps(e.get('data') or {})[:100]}")
     else:
         print(payload.get("summary") or ("ok" if payload.get("ok") else "error"))
+        if payload.get("verb") == "status" and isinstance(payload.get("events"), list) and payload["events"]:
+            for e in payload["events"]:
+                print(f"  ev#{e['seq']} {e['kind']} {json.dumps(e.get('data') or {})[:100]}")
     if not as_json and isinstance(payload.get("warnings"), list):
         for w in payload["warnings"]:
             print(f"! {w}")
@@ -68,13 +114,17 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--not-vendor-of", type=int)
     pr.add_argument("--after", type=int, action="append")
     pr.add_argument("--parent", type=int)
+    pr.add_argument("--resumable", action="store_true")
+    pr.add_argument("--live-steer", action="store_true")
+    pr.add_argument("--resume-ref")
+    pr.add_argument("--due-min", type=float)
     pr.add_argument("--all", action="store_true")
     pr.add_argument("--max", type=int, default=4)
     pr.add_argument("--full", action="store_true")
     pr.add_argument("--json", action="store_true")
 
-    pt = sub.add_parser("task", help="Add, import, list, ack, or requeue tasks")
-    pt.add_argument("action", choices=["add", "import", "list", "ack", "requeue"], nargs="?", default="list")
+    pt = sub.add_parser("task", help="Add, import, list, stop, cancel, assign, hold, reply, accept, reconcile, due")
+    pt.add_argument("action", choices=["add", "import", "list", "ack", "requeue", "stop", "cancel", "assign", "hold", "release", "reply", "accept", "reconcile", "due"], nargs="?", default="list")
     pt.add_argument("title", nargs="?")
     pt.add_argument("--prompt", default="")
     pt.add_argument("--prompt-file")
@@ -91,12 +141,26 @@ def build_parser() -> argparse.ArgumentParser:
     pt.add_argument("--after", type=int, action="append")
     pt.add_argument("--parent", type=int)
     pt.add_argument("--priority", type=int, default=0)
+    pt.add_argument("--resumable", action="store_true")
+    pt.add_argument("--live-steer", action="store_true")
+    pt.add_argument("--resume")
+    pt.add_argument("--fresh", action="store_true")
+    pt.add_argument("--reason")
+    pt.add_argument("--quota-brake", action="store_true")
+    pt.add_argument("--substitute")
+    pt.add_argument("--until-min", type=float)
+    pt.add_argument("--owner")
+    pt.add_argument("--approve-once", action="store_true")
+    pt.add_argument("--requeue", action="store_true")
+    pt.add_argument("--cancel", action="store_true")
+    pt.add_argument("--due-min", type=float)
     pt.add_argument("--json", action="store_true")
 
-    ps = sub.add_parser("send", help="Send a <=500 char message to one task")
+    ps = sub.add_parser("send", help="Send a <=500 char order (use --now to steer live)")
     ps.add_argument("recipient", type=int)
     ps.add_argument("body")
     ps.add_argument("--sender", default="operator")
+    ps.add_argument("--now", action="store_true")
     ps.add_argument("--cwd", default=".")
     ps.add_argument("--json", action="store_true")
 
@@ -116,17 +180,24 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--cwd", default=".")
     pc.add_argument("--json", action="store_true")
 
-    pst = sub.add_parser("status", help="5-line exception-first cockpit or task checkpoint")
+    pst = sub.add_parser("status", help="Exception-first cockpit, cursor diff, checkpoint, or live watch")
     pst.add_argument("--show", type=int)
+    pst.add_argument("--events", type=int)
+    pst.add_argument("--since", type=int)
+    pst.add_argument("--watch", type=int)
     pst.add_argument("--full", action="store_true")
     pst.add_argument("--serve-ro", action="store_true")
     pst.add_argument("--bind", default="127.0.0.1:8787")
     pst.add_argument("--cwd", default=".")
     pst.add_argument("--json", action="store_true")
 
-    psu = sub.add_parser("setup", help="Discovery, consent-gated CLI/skill install, plan advisor")
+    psu = sub.add_parser("setup", help="Discovery, consent-gated CLI/skill install, canary, advisor")
     psu.add_argument("--dry-run", action="store_true")
     psu.add_argument("--probe-quota", action="store_true")
+    psu.add_argument("--canary")
+    psu.add_argument("--account")
+    psu.add_argument("--model")
+    psu.add_argument("--effort")
     psu.add_argument("--install")
     psu.add_argument("--install-skill", choices=["agents", "claude", "codex", "cursor", "agy", "all"])
     psu.add_argument("--apply", action="store_true")
@@ -177,6 +248,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("ok") else 1
 
     if args.cmd == "setup":
+        if args.canary:
+            acct_home = None
+            if args.account:
+                accts = load_accounts()
+                if args.account not in accts:
+                    print(f"unknown account alias: {args.account!r}", file=sys.stderr)
+                    return 2
+                acct_home = accts[args.account].get("home")
+            out = run_cli_canary(args.canary, account_home=acct_home, model=args.model, effort=args.effort, apply=bool(args.apply))
+            print(json.dumps(out, indent=2) if args.json else str(out.get("summary") or out))
+            return 0 if out.get("ok") else 1
         if args.install:
             out = install_cli(args.install, apply=bool(args.apply), yes=bool(args.yes))
             print(json.dumps(out, indent=2) if args.json else str(out.get("summary") or out.get("command_display") or out))
@@ -230,6 +312,9 @@ def main(argv: list[str] | None = None) -> int:
                 for w in r.get("model_warnings") or []:
                     print(f"  ! {w}")
         return 0
+
+    if args.cmd == "status" and args.watch is not None:
+        return _watch_task(default_state_root(Path(args.cwd)), int(args.watch))
 
     if args.cmd == "status" and args.serve_ro:
         host, _, port_s = args.bind.rpartition(":")

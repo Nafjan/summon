@@ -5,29 +5,37 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+from summon_adapters.base import validate_resume_ref
 from summon_core import SCHEMA_VERSION
 from summon_core.capacity import (
     DEFAULT_PIN_MAX_AGE_DAYS,
+    add_quota_brake,
+    add_safety_hold,
     admit_and_reserve,
     check_model_pin_freshness,
     cost_per_verified_outcome,
+    count_eligible_accounts,
     forecast_window,
     inspect_account_model_state,
     probe_cli_default_model,
     probe_machine,
+    release_hold,
     sync_accounts_from_registry,
 )
 from summon_core.gate import bisect_fault, merge_gate, run_check, why_claim
 from summon_core.lease import pick_next_queued, release_leases, wip_counts
-from summon_core.mail import list_unread, pull_unread, send_message
-from summon_core.proc import process_birth_token
+from summon_core.mail import cancel_message, list_unread, pull_unread, send_message
+from summon_core.proc import is_process_alive, process_birth_token
 from summon_core.runner import reconcile_running_attempts, run_attempt
-from summon_core.store import Store, now_ms
-from summon_core.worktree import commit_all, create_worktree, git_head, remove_worktree
+from summon_core.store import MAX_MESSAGE_CHARS, Store, now_ms
+from summon_core.worktree import (
+    commit_all, create_worktree, dirty_status_checked, git_head, remove_worktree,
+)
 
 SUMMARY_CAP = 300
 _RESERVED_KEYS = frozenset({
@@ -49,8 +57,7 @@ def open_store(
         gi = root / ".gitignore"
         if not gi.exists():
             gi.write_text("*\n", encoding="utf-8")
-    roots = evidence_roots or (root, root.parent)
-    return Store(root / "summon.db", allowed_evidence_roots=roots, read_only=read_only)
+    return Store(root / "summon.db", allowed_evidence_roots=evidence_roots or (root, root.parent), read_only=read_only)
 
 
 def compact(
@@ -79,7 +86,6 @@ def _split_check(check_cmd: str | list[str] | None) -> list[str] | None:
         return None
     if isinstance(check_cmd, list):
         return [str(x) for x in check_cmd]
-    # Strip surrounding quotes cleanly on Windows as well as POSIX
     return [tok.strip('"') if os.name == "nt" and len(tok) >= 2 and tok[0] == tok[-1] == '"' else tok
             for tok in shlex.split(check_cmd, posix=(os.name != "nt"))]
 
@@ -96,6 +102,155 @@ def _resolve_not_vendor(store: Store, spec: dict[str, Any]) -> tuple[str | None,
     return str(row["vendor"]).strip().lower(), None
 
 
+def _recover_prev_session(store: Store, task: dict[str, Any]) -> dict[str, Any]:
+    sj: dict[str, Any] = {}
+    if task.get("session_json"):
+        try:
+            raw = json.loads(task["session_json"])
+            if isinstance(raw, dict):
+                sj = raw
+        except ValueError:
+            pass
+    if sj.get("session_id"):
+        return sj
+    row = store.query_one(
+        "SELECT account, asked, effort_asked, resume_ref FROM attempt WHERE task = ? AND resume_ref IS NOT NULL ORDER BY id DESC LIMIT 1",
+        (int(task["id"]),),
+    )
+    if row:
+        spec = task.get("spec") or {}
+        return {
+            **sj,
+            "cli": sj.get("cli") or spec.get("cli"),
+            "account": sj.get("account") or row["account"],
+            "session_id": row["resume_ref"],
+            "model": sj.get("model") or row["asked"],
+            "effort": sj.get("effort") or row["effort_asked"],
+        }
+    return sj
+
+
+def _set_state_if_not_cancelled(
+    store: Store, task_id: int, new_state: str, *, head: str | None = None, reason: str | None = None,
+) -> str:
+    with store.tx() as conn:
+        row = conn.execute("SELECT state FROM task WHERE id = ?", (int(task_id),)).fetchone()
+        if not row:
+            return new_state
+        if row["state"] == "cancelled" and new_state != "cancelled":
+            return "cancelled"
+        sets = ["state = ?"]
+        vals: list[Any] = [new_state]
+        if head is not None:
+            sets.append("head = ?")
+            vals.append(head)
+        if reason is not None:
+            sets.append("reason = ?")
+            vals.append(reason)
+        vals.append(int(task_id))
+        conn.execute(f"UPDATE task SET {', '.join(sets)} WHERE id = ?", tuple(vals))
+        store.append_event("task.state", {"state": new_state, "head": head, "reason": reason}, task_id=int(task_id), conn=conn)
+        return new_state
+
+
+def _cancel_task(store: Store, tid: int, reason: str = "cancelled by operator") -> dict[str, Any]:
+    att = store.query_one("SELECT id FROM attempt WHERE task = ? AND ended IS NULL ORDER BY id DESC LIMIT 1", (tid,))
+    if att:
+        store.set_attempt_after_stop(int(att["id"]), {"mode": "cancel", "reason": reason})
+        store.queue_control(tid, "cancel", "", attempt_id=int(att["id"]), require_live_attempt=True)
+    cancelled_msgs = sum(1 for m in list_unread(store, tid) if cancel_message(store, int(m["id"])))
+    store.set_task_state(tid, "cancelled", reason=reason)
+    deps = store.query("SELECT task FROM task_after WHERE predecessor = ?", (tid,))
+    blocked: list[int] = []
+    for d in deps:
+        dt = store.get_task(int(d["task"]))
+        if dt and dt["state"] in ("queued", "held"):
+            store.set_task_state(int(d["task"]), "held", reason=f"blocked: parent t-{tid} cancelled")
+            blocked.append(int(d["task"]))
+    return {"cancelled_mail": cancelled_msgs, "blocked_dependents": blocked}
+
+
+def _update_task_spec(store: Store, tid: int, mutate: Any, *, conn: Any = None) -> dict[str, Any]:
+    def _do(c: Any) -> dict[str, Any]:
+        row = c.execute("SELECT spec_json FROM task WHERE id = ?", (int(tid),)).fetchone()
+        sp = json.loads(row["spec_json"]) if (row and row["spec_json"]) else {}
+        mutate(sp)
+        c.execute("UPDATE task SET spec_json = ? WHERE id = ?", (json.dumps(sp), int(tid)))
+        return sp
+
+    if conn is not None:
+        return _do(conn)
+    with store.tx() as c:
+        return _do(c)
+
+
+def _finalize_owned_task_state(
+    store: Store, task_id: int, attempt_id: int, new_state: str, *, head: str | None = None, reason: str | None = None,
+) -> str:
+    with store.tx() as conn:
+        tr = conn.execute("SELECT state FROM task WHERE id = ?", (int(task_id),)).fetchone()
+        if not tr:
+            return new_state
+        la = conn.execute("SELECT max(id) AS m FROM attempt WHERE task = ?", (int(task_id),)).fetchone()
+        ar = conn.execute("SELECT after_stop FROM attempt WHERE id = ?", (int(attempt_id),)).fetchone()
+        if tr["state"] != "running" or int((la["m"] if la else 0) or 0) != int(attempt_id) or (ar and ar["after_stop"]):
+            return str(tr["state"])
+        sets = ["state = ?"]
+        vals: list[Any] = [new_state]
+        if head is not None:
+            sets.append("head = ?")
+            vals.append(head)
+        if reason is not None:
+            sets.append("reason = ?")
+            vals.append(reason)
+        vals.append(int(task_id))
+        conn.execute(f"UPDATE task SET {', '.join(sets)} WHERE id = ? AND state = 'running'", tuple(vals))
+        store.append_event("task.state", {"state": new_state, "head": head, "reason": reason}, task_id=int(task_id), conn=conn)
+        return new_state
+
+
+def _finish_attempt_state(
+    store: Store, task_id: int, attempt_id: int, fallback_state: str, reason: str, *, head: str | None = None,
+) -> str:
+    arow = store.query_one("SELECT after_stop FROM attempt WHERE id = ?", (int(attempt_id),))
+    if arow and arow["after_stop"]:
+        return _apply_after_stop(store, task_id, attempt_id, fallback_state, reason)
+    return _finalize_owned_task_state(store, task_id, attempt_id, fallback_state, head=head, reason=reason)
+
+
+def _apply_after_stop(store: Store, task_id: int, attempt_id: int, fallback_state: str, reason: str) -> str:
+    with store.tx() as conn:
+        arow = conn.execute("SELECT after_stop FROM attempt WHERE id = ?", (int(attempt_id),)).fetchone()
+        conn.execute("UPDATE attempt SET after_stop = NULL WHERE id = ?", (int(attempt_id),))
+    disp: dict[str, Any] = {}
+    if arow and arow["after_stop"]:
+        try:
+            disp = json.loads(arow["after_stop"])
+        except ValueError:
+            disp = {}
+    mode = str(disp.get("mode") or "")
+    note = str(disp.get("note") or "").strip()
+    if mode == "cancel":
+        _cancel_task(store, task_id, str(disp.get("reason") or reason))
+        return "cancelled"
+    if mode == "resume":
+        _update_task_spec(store, task_id, lambda sp: sp.__setitem__("resume", True))
+        if note:
+            send_message(store, "operator", task_id, note[:MAX_MESSAGE_CHARS])
+        return _set_state_if_not_cancelled(store, task_id, "queued", reason="stopped and requeued resume")
+    if mode == "fresh":
+        def _clear_res(sp: dict[str, Any]) -> None:
+            sp.pop("resume", None)
+            sp.pop("resume_ref", None)
+        _update_task_spec(store, task_id, _clear_res)
+        if note:
+            send_message(store, "operator", task_id, note[:MAX_MESSAGE_CHARS])
+        return _set_state_if_not_cancelled(store, task_id, "queued", reason="stopped and requeued fresh")
+    if mode == "hold":
+        return _set_state_if_not_cancelled(store, task_id, "held", reason="stopped by operator")
+    return _set_state_if_not_cancelled(store, task_id, fallback_state, reason=reason)
+
+
 def execute_task(
     store: Store, task_id: int, state_root: Path, *, repo_cwd: Path | None = None, full: bool = False,
 ) -> dict[str, Any]:
@@ -104,6 +259,59 @@ def execute_task(
         return compact("run", ok=False, task=task_id, summary=f"task {task_id} not found")
 
     spec = dict(task["spec"])
+    # Validate explicit resume_ref (even empty string "") and full session route BEFORE admission!
+    prev_sess = _recover_prev_session(store, task)
+    resume_ref: str | None = None
+    if "resume_ref" in spec and spec["resume_ref"] is not None:
+        try:
+            resume_ref = validate_resume_ref(str(spec["resume_ref"]))
+        except ValueError as exc:
+            msg = str(exc)
+            store.set_task_state(task_id, "held", reason=msg)
+            return compact("run", ok=False, task=task_id, state="held", summary=msg, reason=msg)
+    elif spec.get("resume"):
+        resume_ref = prev_sess.get("session_id")
+        if not resume_ref:
+            msg = "resume requested but task has no recorded session_id"
+            store.set_task_state(task_id, "held", reason=msg)
+            return compact("run", ok=False, task=task_id, state="held", summary=msg, reason=msg)
+        try:
+            resume_ref = validate_resume_ref(str(resume_ref))
+        except ValueError as exc:
+            msg = str(exc)
+            store.set_task_state(task_id, "held", reason=msg)
+            return compact("run", ok=False, task=task_id, state="held", summary=msg, reason=msg)
+
+    if resume_ref:
+        # Strict route for EVERY resume (even without prior task metadata) — never cross-vendor fallback!
+        route_updates: dict[str, Any] = {"strict_route": True}
+        if prev_sess:
+            prev_cli = prev_sess.get("cli")
+            if prev_cli and spec.get("cli") and spec["cli"] != prev_cli:
+                msg = f"incompatible resume cli: asked={spec['cli']!r} session={prev_cli!r}"
+                store.set_task_state(task_id, "held", reason=msg)
+                return compact("run", ok=False, task=task_id, state="held", summary=msg, reason=msg)
+            if prev_sess.get("account") and spec.get("account") and spec["account"] != prev_sess["account"]:
+                msg = f"incompatible resume account: asked={spec['account']!r} session={prev_sess['account']!r}"
+                store.set_task_state(task_id, "held", reason=msg)
+                return compact("run", ok=False, task=task_id, state="held", summary=msg, reason=msg)
+            if prev_cli and not spec.get("cli"):
+                spec["cli"] = route_updates["cli"] = prev_cli
+            if prev_sess.get("account") and not spec.get("account"):
+                spec["account"] = route_updates["account"] = prev_sess["account"]
+            if prev_sess.get("model") and not spec.get("model"):
+                spec["model"] = route_updates["model"] = prev_sess["model"]
+            if prev_sess.get("effort") and not spec.get("effort"):
+                spec["effort"] = route_updates["effort"] = prev_sess["effort"]
+            if prev_sess.get("cwd") and not spec.get("cwd"):
+                spec["cwd"] = route_updates["cwd"] = prev_sess["cwd"]
+        spec["strict_route"] = True
+        with store.tx() as conn:
+            cur_raw = conn.execute("SELECT spec_json FROM task WHERE id = ?", (int(task_id),)).fetchone()
+            cur_sp = json.loads(cur_raw["spec_json"]) if cur_raw else {}
+            cur_sp.update(route_updates)
+            conn.execute("UPDATE task SET spec_json = ? WHERE id = ?", (json.dumps(cur_sp), int(task_id)))
+
     excl_vendor, excl_err = _resolve_not_vendor(store, spec)
     if excl_err:
         store.set_task_state(task_id, "held", reason=excl_err)
@@ -111,7 +319,10 @@ def execute_task(
     if excl_vendor:
         spec["not_vendor"] = excl_vendor
         with store.tx() as conn:
-            conn.execute("UPDATE task SET spec_json = ? WHERE id = ?", (json.dumps(spec), int(task_id)))
+            cur_raw = conn.execute("SELECT spec_json FROM task WHERE id = ?", (int(task_id),)).fetchone()
+            cur_sp = json.loads(cur_raw["spec_json"]) if cur_raw else {}
+            cur_sp["not_vendor"] = excl_vendor
+            conn.execute("UPDATE task SET spec_json = ? WHERE id = ?", (json.dumps(cur_sp), int(task_id)))
 
     if spec.get("exact_model") and not spec.get("model"):
         msg = "exact_model=True requires an explicit model"
@@ -128,12 +339,36 @@ def execute_task(
         )
 
     model_extra: dict[str, Any] = {}
+    review_wt: Path | None = None
+    review_base_repo: Path | None = None
+    wt_lease_held = False
     try:
         account = next((a for a in store.list_accounts() if a["alias"] == decision.account), None)
         if not account:
             raise RuntimeError("admitted account disappeared")
 
         acct_home = account["profile"] if (account["profile"] and not str(account["profile"]).startswith("default")) else None
+        mism_err: str | None = None
+        mism_msg = ""
+        if resume_ref:
+            exp_cli = prev_sess.get("cli") or spec.get("cli") or decision.cli
+            exp_acct = prev_sess.get("account") or spec.get("account") or decision.account
+            if exp_cli and account["cli"] != exp_cli:
+                mism_err, mism_msg = "incompatible_resume_cli", f"incompatible resume cli: expected={exp_cli!r} got={account['cli']!r}"
+            elif exp_acct and account["alias"] != exp_acct:
+                mism_err, mism_msg = "incompatible_resume_account", f"incompatible resume account: expected={exp_acct!r} got={account['alias']!r}"
+            elif prev_sess and "home" in prev_sess and (prev_sess.get("home") or None) != (acct_home or None):
+                mism_err, mism_msg = "incompatible_resume_home", f"incompatible resume account home: expected={prev_sess.get('home')!r} got={acct_home!r}"
+        elif decision.cli and account["cli"] != decision.cli:
+            mism_err, mism_msg = "account_cli_changed", f"reserved account cli changed: expected={decision.cli!r} got={account['cli']!r}"
+        if mism_err is not None:
+            with store.tx() as conn:
+                conn.execute("UPDATE attempt SET ended = ?, error = ?, phase = 'failed' WHERE id = ?", (now_ms(), mism_err, attempt_id))
+                store.expire_attempt_controls(attempt_id, forward_steers_to_mail=True, conn=conn)
+                store.append_event("attempt.end", {"attempt_id": attempt_id, "error": mism_err}, task_id=task_id, conn=conn)
+            release_leases(store, attempt_id)
+            final_st = _finish_attempt_state(store, task_id, attempt_id, "held", mism_msg)
+            return compact("run", ok=False, task=task_id, state=final_st, summary=mism_msg, reason=mism_err)
         dm = probe_cli_default_model(account["cli"], acct_home)
         cli_default = dm["model"]
         policy = account.get("policy") or {}
@@ -160,11 +395,39 @@ def execute_task(
             model_extra["warnings"] = model_warnings
 
         write_mode = bool(spec.get("write"))
+        role = str(spec.get("role") or "maker")
         base_cwd = Path(repo_cwd or spec.get("cwd") or Path.cwd()).resolve()
         run_cwd = base_cwd
         base_sha: str | None = None
+
         if write_mode:
-            run_cwd, _branch, base_sha = create_worktree(base_cwd, state_root, f"t{task_id}-a{attempt_id}")
+            saved_wt = Path(task["worktree"]).resolve() if task.get("worktree") else None
+            if saved_wt and saved_wt.exists():
+                run_cwd = saved_wt
+                try:
+                    base_sha = git_head(run_cwd)
+                except Exception:
+                    base_sha = None
+            else:
+                run_cwd, _branch, base_sha = create_worktree(base_cwd, state_root, f"t{task_id}-a{attempt_id}")
+            wt_lease_held = True
+        elif role == "review" and task.get("after"):
+            # Independent review: bind cleanly to detached predecessor commit (Seat 3 High #12)
+            pred_sha = None
+            for pred_id in task["after"]:
+                pr = store.query_one("SELECT head FROM task WHERE id = ?", (int(pred_id),))
+                if pr and pr["head"]:
+                    pred_sha = str(pr["head"])
+                    break
+            if pred_sha and (base_cwd / ".git").exists():
+                review_wt, _, base_sha = create_worktree(base_cwd, state_root, f"rev-t{task_id}-a{attempt_id}", base_ref=pred_sha, detached=True)
+                review_base_repo = base_cwd
+                run_cwd = review_wt
+            elif (base_cwd / ".git").exists():
+                try:
+                    base_sha = git_head(base_cwd)
+                except Exception:
+                    base_sha = None
         elif (base_cwd / ".git").exists():
             try:
                 base_sha = git_head(base_cwd)
@@ -175,12 +438,17 @@ def execute_task(
         check_argv = _split_check(spec.get("check"))
         msgs = pull_unread(store, task_id)
         prompt = str(spec.get("prompt") or "")
+        if resume_ref or task.get("dirty_files"):
+            facts = f"head={str(task.get('head') or base_sha or 'none')[:12]}, dirty_files={task.get('dirty_files') or 0}"
+            if write_mode:
+                facts += f", worktree={run_cwd}"
+            prompt = f"<store_facts>Previous attempt context: {facts}. Verify disk state before trusting memory.</store_facts>\n\n{prompt}"
         if msgs:
             inbox_block = "\n".join(f"[m{m['id']} from {m['sender']}]: {m['body']}" for m in msgs)
             prompt = f"<inbox>\n{inbox_block}\n</inbox>\n\n{prompt}"
 
-        # Inject predecessor summaries cleanly for advisory synthesis / review tasks
-        if spec.get("role") in ("synth", "review") and task.get("after"):
+        # Inject predecessor summaries ONLY for synthesis tasks — never maker prose to reviewers!
+        if role == "synth" and task.get("after"):
             blocks = []
             for pred_id in task["after"]:
                 pa = store.query_one("SELECT result_json, head, vendor, proof FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1", (int(pred_id),))
@@ -191,45 +459,95 @@ def execute_task(
                 prompt = "<predecessors>\n" + "\n".join(blocks) + "\n</predecessors>\n\n" + prompt
 
         permission = str(spec.get("permission") or ("write" if write_mode else "read-only"))
+        resumable = bool(spec.get("resumable") or spec.get("live_steer") or resume_ref)
+        live_steer = bool(spec.get("live_steer"))
+        ruling_rev = int(task.get("ruling_rev") or 0)
+        with store.tx() as conn:
+            conn.execute("UPDATE attempt SET ruling_rev = ? WHERE id = ?", (ruling_rev, attempt_id))
+        if write_mode:
+            known_d, lines_d = dirty_status_checked(run_cwd)
+            store.record_task_session(task_id, prev_sess or {"cli": account["cli"], "account": account["alias"], "cwd": str(run_cwd)},
+                                      worktree=str(run_cwd), dirty_files=len(lines_d) if known_d else task.get("dirty_files"))
+
         res = run_attempt(
             store, task_id, account, prompt, run_cwd, logs_dir,
             permission=permission, model=asked_model, effort=spec.get("effort"),
-            wall_timeout_s=float(spec.get("timeout_s") or 600.0), base_sha=base_sha,
-            attempt_id=attempt_id,
+            wall_timeout_s=float(spec.get("timeout_s") or 1800.0), base_sha=base_sha,
+            attempt_id=attempt_id, resume_ref=resume_ref, resumable=resumable,
+            live_steer=live_steer, exact_model=bool(spec.get("exact_model")),
+            verify_model_on_first_event=bool(resume_ref and asked_model),
+            release_worktree_lease=not write_mode,
         )
 
+        # Preserve prior valid session_id if this failed attempt captured none!
+        final_sid = res.get("session_id") or resume_ref or prev_sess.get("session_id")
+        if final_sid:
+            sess_rec = {
+                "cli": account["cli"], "account": account["alias"], "home": acct_home,
+                "cwd": str(run_cwd), "session_id": final_sid,
+                "model": asked_model or res.get("served_model") or prev_sess.get("model"),
+                "effort": spec.get("effort") or res.get("effort_served") or prev_sess.get("effort"),
+                "permission": permission,
+            }
+        else:
+            sess_rec = prev_sess
+        known_d, lines_d = dirty_status_checked(run_cwd) if write_mode else (True, [])
+        d_files = len(lines_d) if known_d else int(task.get("dirty_files") or 0)
+        if sess_rec or write_mode:
+            store.record_task_session(task_id, sess_rec, worktree=str(run_cwd) if write_mode else None, dirty_files=d_files)
+        if final_sid:
+            model_extra["resume_ref"] = final_sid
+
+        arow = store.query_one("SELECT after_stop FROM attempt WHERE id = ?", (int(attempt_id),))
+        if arow and arow["after_stop"]:
+            ek = res.get("error_kind") or "stopped_by_operator"
+            fb = "cancelled" if ek == "cancelled_by_operator" else "held"
+            final_st = _apply_after_stop(store, task_id, attempt_id, fb, ek)
+            return compact("run", ok=False, task=task_id, state=final_st, exit_code=res.get("exit_code"),
+                           summary=res.get("summary") or "stopped by operator", log_path=res.get("log_path"),
+                           reason=ek, extra={**model_extra, "dirty_files": d_files, **({"worktree": str(run_cwd)} if write_mode else {})})
+
         if not res["ok"]:
-            store.set_task_state(task_id, "failed", reason=res.get("error_kind") or "attempt failed")
+            ek = res.get("error_kind") or "attempt failed"
+            if ek == "cancelled_by_operator":
+                final_st = _apply_after_stop(store, task_id, attempt_id, "cancelled", "cancelled by operator")
+                return compact("run", ok=False, task=task_id, state=final_st, exit_code=res.get("exit_code"),
+                               summary=res.get("summary") or "cancelled", log_path=res.get("log_path"),
+                               reason=ek, extra={**model_extra, "dirty_files": d_files, **({"worktree": str(run_cwd)} if write_mode else {})})
+            if ek == "interrupted_by_operator":
+                final_st = _apply_after_stop(store, task_id, attempt_id, "held", "interrupted by operator")
+                return compact("run", ok=False, task=task_id, state=final_st, exit_code=res.get("exit_code"),
+                               summary=res.get("summary") or "interrupted", log_path=res.get("log_path"),
+                               reason=ek, extra={**model_extra, "dirty_files": d_files, **({"worktree": str(run_cwd)} if write_mode else {})})
+            final_st = _finalize_owned_task_state(store, task_id, attempt_id, "failed", reason=ek)
             return compact(
-                "run", ok=False, task=task_id, state="failed", exit_code=res.get("exit_code"),
+                "run", ok=False, task=task_id, state=final_st, exit_code=res.get("exit_code"),
                 served_model=res.get("served_model"), served_vendor=res.get("served_vendor"),
                 proof=res.get("proof"), summary=res.get("summary") or "attempt failed",
-                log_path=res.get("log_path"), reason=res.get("error_kind"), extra=model_extra or None,
+                log_path=res.get("log_path"), reason=ek, extra=model_extra or None,
             )
 
-        # Exact-model verification (fail closed on mismatch or unverified proof)
         if spec.get("exact_model") and spec.get("model"):
             if res.get("proof") != "reported" or res.get("served_model") != spec["model"]:
                 msg = f"exact_model mismatch: asked={spec['model']!r} served={res.get('served_model')!r} proof={res.get('proof')!r}"
-                store.set_task_state(task_id, "failed", reason=msg)
-                return compact("run", ok=False, task=task_id, state="failed",
+                final_st = _finalize_owned_task_state(store, task_id, attempt_id, "failed", reason=msg)
+                return compact("run", ok=False, task=task_id, state=final_st,
                                served_model=res.get("served_model"), served_vendor=res.get("served_vendor"),
                                proof=res.get("proof"), summary=msg, reason=msg, log_path=res.get("log_path"),
                                extra=model_extra or None)
 
-        # Post-run served-vendor independence enforcement (kills silent proxy fallback!)
         if excl_vendor:
             if res.get("proof") != "reported" or not res.get("served_vendor"):
                 msg = f"independence unverified (served vendor proof={res.get('proof')!r})"
-                store.set_task_state(task_id, "unverified", reason=msg)
-                return compact("run", ok=False, task=task_id, state="unverified",
+                final_st = _finalize_owned_task_state(store, task_id, attempt_id, "unverified", reason=msg)
+                return compact("run", ok=False, task=task_id, state=final_st,
                                served_model=res.get("served_model"), served_vendor=res.get("served_vendor"),
                                proof=res.get("proof"), summary=msg, reason=msg, log_path=res.get("log_path"),
                                extra=model_extra or None)
             if str(res["served_vendor"]).lower() == excl_vendor:
                 msg = f"independence violated: served vendor {res['served_vendor']!r} matches excluded {excl_vendor!r}"
-                store.set_task_state(task_id, "failed", reason=msg)
-                return compact("run", ok=False, task=task_id, state="failed",
+                final_st = _finalize_owned_task_state(store, task_id, attempt_id, "failed", reason=msg)
+                return compact("run", ok=False, task=task_id, state=final_st,
                                served_model=res.get("served_model"), served_vendor=res.get("served_vendor"),
                                proof=res.get("proof"), summary=msg, reason=msg, log_path=res.get("log_path"),
                                extra=model_extra or None)
@@ -237,6 +555,10 @@ def execute_task(
         head_sha = base_sha
         if write_mode:
             head_sha = commit_all(run_cwd, f"summon: task t-{task_id}")
+            known_after, lines_after = dirty_status_checked(run_cwd)
+            if known_after:
+                d_files = len(lines_after)
+                store.record_task_session(task_id, sess_rec, worktree=str(run_cwd), dirty_files=d_files)
         if head_sha:
             with store.tx() as conn:
                 conn.execute("UPDATE attempt SET head = ? WHERE id = ?", (head_sha, attempt_id))
@@ -246,61 +568,61 @@ def execute_task(
                 red_wt, _, _ = create_worktree(base_cwd, state_root, f"t{task_id}-red", base_ref=base_sha, detached=True)
                 try:
                     red = run_check(store, attempt_id, check_argv, red_wt, logs_dir,
-                                    stage="base_red", sha=base_sha, expect_nonzero=True)
+                                    stage="base_red", sha=base_sha, expect_nonzero=True, ruling_rev=ruling_rev)
                 finally:
                     remove_worktree(base_cwd, red_wt, force=True)
                 if not red["passed"] or red["exit_code"] == 124:
                     msg = f"red_first failed: base check exit={red['exit_code']} on {base_sha[:12]}"
-                    store.set_task_state(task_id, "failed", head=head_sha, reason=msg)
-                    return compact("run", ok=False, task=task_id, state="failed", exit_code=red["exit_code"],
+                    final_st = _finish_attempt_state(store, task_id, attempt_id, "failed", msg, head=head_sha)
+                    return compact("run", ok=False, task=task_id, state=final_st, exit_code=red["exit_code"],
                                    head=head_sha, gate_passed=False, summary=msg, log_path=red["log_path"],
                                    reason=msg, extra=model_extra or None)
 
-            chk = run_check(store, attempt_id, check_argv, run_cwd, logs_dir, stage="head_green", sha=head_sha)
+            chk = run_check(store, attempt_id, check_argv, run_cwd, logs_dir, stage="head_green", sha=head_sha, ruling_rev=ruling_rev)
             gate_passed = bool(chk["passed"])
-            new_state = "ready" if gate_passed else "failed"
-            store.set_task_state(task_id, new_state, head=head_sha,
-                                 reason=None if gate_passed else f"check failed (exit {chk['exit_code']})")
+            target_st = "ready" if gate_passed else "failed"
+            final_st = _finish_attempt_state(store, task_id, attempt_id, target_st,
+                                             None if gate_passed else f"check failed (exit {chk['exit_code']})", head=head_sha)
             extra = dict(model_extra)
             if full:
                 extra["output"] = res.get("full_text")
             return compact(
-                "run", ok=gate_passed, task=task_id, state=new_state, exit_code=chk["exit_code"],
+                "run", ok=gate_passed and final_st == target_st, task=task_id, state=final_st, exit_code=chk["exit_code"],
                 head=head_sha, served_model=res.get("served_model"), served_vendor=res.get("served_vendor"),
                 proof=res.get("proof"), gate_passed=gate_passed,
                 summary=res.get("summary") or ("gate passed" if gate_passed else "gate failed"),
                 log_path=chk["log_path"], extra=extra or None,
             )
 
-        # Read-only Q&A ends as 'done' (prevents 10-question WIP lockup!); write without --check stays 'unverified'
-        final_state = "done" if not write_mode else "unverified"
-        store.set_task_state(task_id, final_state, head=head_sha,
-                             reason=None if not write_mode else "no --check defined")
+        target_st = "done" if not write_mode else "unverified"
+        final_st = _finish_attempt_state(store, task_id, attempt_id, target_st,
+                                         None if not write_mode else "no --check defined", head=head_sha)
         extra = dict(model_extra)
         if full:
             extra["output"] = res.get("full_text")
         return compact(
-            "run", ok=True, task=task_id, state=final_state, exit_code=res.get("exit_code"),
+            "run", ok=final_st == target_st, task=task_id, state=final_st, exit_code=res.get("exit_code"),
             head=head_sha, served_model=res.get("served_model"), served_vendor=res.get("served_vendor"),
             proof=res.get("proof"), gate_passed=None,
-            summary=res.get("summary") or f"completed ({final_state})",
+            summary=res.get("summary") or f"completed ({final_st})",
             log_path=res.get("log_path"), extra=extra or None,
         )
     except Exception as exc:
         err = f"execution_error: {str(exc)[:180]}"
         with store.tx() as conn:
-            conn.execute(
-                "UPDATE attempt SET ended = ?, error = ? WHERE id = ? AND ended IS NULL",
-                (now_ms(), err, attempt_id),
-            )
+            conn.execute("UPDATE attempt SET ended = ?, error = ?, phase = 'failed' WHERE id = ? AND ended IS NULL", (now_ms(), err, attempt_id))
+            store.expire_attempt_controls(attempt_id, forward_steers_to_mail=True, conn=conn)
             store.append_event("attempt.end", {"attempt_id": attempt_id, "error": err}, task_id=task_id, conn=conn)
-        release_leases(store, attempt_id)
-        store.set_task_state(task_id, "failed", reason=err)
-        return compact("run", ok=False, task=task_id, state="failed", summary=err, reason=err)
+        final_st = _finish_attempt_state(store, task_id, attempt_id, "failed", err)
+        return compact("run", ok=False, task=task_id, state=final_st, summary=err, reason=err)
+    finally:
+        if wt_lease_held:
+            release_leases(store, attempt_id)
+        if review_wt is not None and review_base_repo is not None:
+            remove_worktree(review_base_repo, review_wt, force=True)
 
 
 def _run_wave_parallel(state_root: Path, max_workers: int, *, full: bool = False) -> list[dict[str, Any]]:
-    """Run eligible tasks concurrently using per-thread SQLite connections."""
     results: list[dict[str, Any]] = []
     dispatched: set[int] = set()
     max_w = max(1, int(max_workers))
@@ -312,13 +634,17 @@ def _run_wave_parallel(state_root: Path, max_workers: int, *, full: bool = False
     with open_store(state_root) as main_st, ThreadPoolExecutor(max_workers=max_w) as pool:
         idx = 0
         while idx < max_w * 4:
-            queue = [q for q in pick_next_queued(main_st, dispatch_index=idx) if int(q["id"]) not in dispatched]
-            if not queue:
-                break
-            batch = queue[:max_w]
-            for item in batch:
+            batch: list[dict[str, Any]] = []
+            for _ in range(max_w):
+                queue = [q for q in pick_next_queued(main_st, dispatch_index=idx) if int(q["id"]) not in dispatched]
+                if not queue:
+                    break
+                item = queue[0]
                 dispatched.add(int(item["id"]))
+                batch.append(item)
                 idx += 1
+            if not batch:
+                break
             futs = [pool.submit(_worker, int(item["id"])) for item in batch]
             for fut in as_completed(futs):
                 results.append(fut.result())
@@ -328,14 +654,15 @@ def _run_wave_parallel(state_root: Path, max_workers: int, *, full: bool = False
 
 
 def import_wave_jsonl(store: Store, jsonl_path: Path, default_cwd: Path) -> list[int]:
-    """Batch-import tasks from JSONL with DAG cycle validation."""
     items = [json.loads(ln) for ln in jsonl_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     key_to_id: dict[str, int] = {}
     created: list[int] = []
     for item in items:
         raw_after = item.get("after") or []
         resolved_after = [key_to_id[a] if isinstance(a, str) and a in key_to_id else int(a) for a in raw_after]
-        spec = {
+        parent_raw = item.get("parent")
+        parent_id = key_to_id.get(parent_raw) if isinstance(parent_raw, str) and parent_raw in key_to_id else (int(parent_raw) if parent_raw is not None else None)
+        spec: dict[str, Any] = {
             "title": item.get("title") or item.get("id"),
             "prompt": item.get("prompt", ""),
             "cwd": str(Path(item.get("cwd") or default_cwd).resolve()),
@@ -348,19 +675,120 @@ def import_wave_jsonl(store: Store, jsonl_path: Path, default_cwd: Path) -> list
             "not_vendor": item.get("not_vendor"),
             "not_vendor_of": key_to_id.get(item.get("not_vendor_of")) if isinstance(item.get("not_vendor_of"), str) else item.get("not_vendor_of"),
         }
-        for opt_key in ("pinned_at", "pin_max_age_days", "model_source"):
+        for opt_key in ("pinned_at", "pin_max_age_days", "model_source", "resumable", "live_steer", "effort",
+                        "resume_ref", "exact_model", "side_effects", "requires_paid", "red_first"):
             if item.get(opt_key) is not None:
                 spec[opt_key] = item[opt_key]
-        tid = store.add_task(spec, after=resolved_after, priority=int(item.get("priority") or 0))
+        tid = store.add_task(spec, after=resolved_after, parent=parent_id, priority=int(item.get("priority") or 0), due=item.get("due"))
         if item.get("id"):
             key_to_id[str(item["id"])] = tid
         created.append(tid)
     return created
 
 
+def compute_next_actions(store: Store, task: dict[str, Any], att: dict[str, Any] | None, eligible: int) -> list[str]:
+    tid = int(task["id"])
+    state = str(task.get("state") or "")
+    steer_mode = str((att or {}).get("steer_mode") or "none")
+    if state == "running":
+        acts = ["wait"]
+        if steer_mode in ("live", "next_turn"):
+            acts.append(f"send {tid} --now")
+        acts.extend([f"task stop {tid}", f"task cancel {tid}"])
+        return acts
+    if state == "queued":
+        return [f"run --all", f"task assign {tid}", f"task cancel {tid}"] if eligible > 0 else [f"task assign {tid}", f"task hold {tid}", f"task cancel {tid}"]
+    if state == "held":
+        return [f'task reply {tid} --prompt "<ruling>"', f"task requeue {tid}", f"task assign {tid}", f"task cancel {tid}"]
+    if state == "unknown":
+        return [f"task reconcile {tid}", f"task cancel {tid}"]
+    if state == "failed":
+        return [f"task requeue {tid}", f"task assign {tid}", f"task stop {tid} --fresh", f"task cancel {tid}"]
+    if state == "ready":
+        rec = store.query_one(
+            "SELECT r.ruling_rev FROM gate_receipt r JOIN attempt a ON a.id = r.attempt WHERE a.task = ? AND r.stage='head_green' AND r.exit_code=0 ORDER BY r.id DESC LIMIT 1",
+            (tid,),
+        )
+        fresh_ok = bool(rec and int(rec["ruling_rev"] or 0) == int(task.get("ruling_rev") or 0))
+        return ([f"task accept {tid}", f"gate {tid} --merge", f'send {tid} "<msg>"'] if fresh_ok else [f"gate {tid}", f'send {tid} "<msg>"'])
+    if state == "unverified":
+        return [f"gate {tid}", f'send {tid} "<msg>"']
+    return []
+
+
+def task_status_record(store: Store, row: Any) -> dict[str, Any]:
+    tid = int(row["id"])
+    spec = json.loads(row["spec_json"])
+    att = store.query_one("SELECT * FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1", (tid,))
+    att_d = dict(att) if att else None
+    ts = now_ms()
+    unread = store.query_one("SELECT COUNT(*) AS c FROM message WHERE recipient = ? AND ack IS NULL AND cancelled IS NULL", (tid,))
+    after = [int(r["predecessor"]) for r in store.query("SELECT predecessor FROM task_after WHERE task = ? ORDER BY predecessor", (tid,))]
+    sess = json.loads(row["session_json"]) if row["session_json"] else {}
+    task_info = {"id": tid, "state": row["state"], "spec": spec, "due": row["due"], "after": after, "ruling_rev": row["ruling_rev"]}
+    elig = count_eligible_accounts(store, task_info) if row["state"] in ("queued", "held") else None
+    rec: dict[str, Any] = {
+        "id": f"t-{tid}",
+        "goal": str(spec.get("title") or spec.get("prompt") or "")[:64],
+        "state": row["state"],
+        "phase": (att_d["phase"] if (att_d and row["state"] == "running") else row["state"]),
+    }
+    if att_d and att_d.get("last_event_at"):
+        rec["age_s"] = max(0, (ts - int(att_d["last_event_at"])) // 1000)
+    if att_d and att_d.get("tool"):
+        rec["tool"] = att_d["tool"]
+    if att_d and row["state"] == "running":
+        rec["child_alive"] = is_process_alive(att_d.get("pid"), att_d.get("birth"))
+    if att_d:
+        rec["account"] = att_d["account"]
+        rec["steer_mode"] = att_d.get("steer_mode") or "none"
+        if att_d.get("asked"):
+            rec["model"] = att_d["asked"]
+        if att_d.get("served") and att_d["served"] != att_d.get("asked"):
+            rec["served"] = att_d["served"]
+        if att_d.get("effort_asked") or sess.get("effort"):
+            rec["effort"] = att_d.get("effort_asked") or sess.get("effort")
+    cli_val = sess.get("cli") or spec.get("cli")
+    if cli_val:
+        rec["cli"] = cli_val
+    live_ref = sess.get("session_id") or (att_d.get("resume_ref") if att_d else None)
+    if live_ref:
+        rec["resume_ref"] = live_ref
+    if row["worktree"]:
+        rec["worktree"] = row["worktree"]
+    if row["head"]:
+        rec["head"] = str(row["head"])[:12]
+    if row["dirty_files"]:
+        rec["dirty_files"] = int(row["dirty_files"])
+    if unread and int(unread["c"]) > 0:
+        rec["unread_mail"] = int(unread["c"])
+    if row["due"]:
+        rec["due"] = int(row["due"])
+    if row["date_moves"]:
+        rec["date_moves"] = int(row["date_moves"])
+    if elig is not None:
+        rec["eligible_accounts"] = elig
+    if row["reason"]:
+        rec["why"] = str(row["reason"])[:100]
+    acts = compute_next_actions(store, task_info, att_d, elig if elig is not None else 1)
+    if acts:
+        rec["next_actions"] = acts
+    return rec
+
+
 def cockpit_lines(store: Store) -> list[str]:
+    ts = now_ms()
+    seq = store.latest_event_seq()
+    running = store.query("SELECT id FROM task WHERE state = 'running'")
     decisions = store.query("SELECT id, reason FROM task WHERE state IN ('held', 'unknown') ORDER BY id")
-    at_risk = store.query("SELECT id, reason FROM task WHERE state = 'failed' ORDER BY id")
+    overdue = store.query("SELECT id, due FROM task WHERE due IS NOT NULL AND due < ? AND state NOT IN ('done','cancelled')", (ts,))
+    at_risk = store.query("SELECT id, reason, date_moves FROM task WHERE state = 'failed' OR date_moves >= 1 ORDER BY id")
+    queued = store.query("SELECT id, spec_json, due, state FROM task WHERE state = 'queued'")
+    zero_elig = 0
+    for q in queued:
+        deps = [int(r["predecessor"]) for r in store.query("SELECT predecessor FROM task_after WHERE task = ?", (int(q["id"]),))]
+        if count_eligible_accounts(store, {"state": q["state"], "spec": json.loads(q["spec_json"]), "due": q["due"], "after": deps}) == 0:
+            zero_elig += 1
     wc = wip_counts(store)
     claims = store.query("SELECT id, valid FROM claim_status")
     stale_n = sum(1 for c in claims if not c["valid"])
@@ -377,9 +805,14 @@ def cockpit_lines(store: Store) -> list[str]:
             cap_parts.append(f"{a['alias']}:PIN_STALE")
     mem = probe_machine()["memory"]
     ram_txt = f"RAM {mem['free_mb']}MB free" if mem["free_mb"] is not None else "RAM unknown"
+    head_line = f"running {len(running)} | needs you {len(decisions)} | overdue {len(overdue)} | oldest unread {wc['oldest_unread_min']} min | store event {seq}"
+    risk_detail = f" (first: t-{at_risk[0]['id']} {at_risk[0]['reason'] or 'date_moved'})" if at_risk else ""
+    if zero_elig:
+        risk_detail += f" · eligible=0:{zero_elig}"
     return [
+        head_line,
         f"DECISIONS  {len(decisions)} required" + (f" (first: t-{decisions[0]['id']} {decisions[0]['reason']})" if decisions else ""),
-        f"AT RISK    {len(at_risk)} failed" + (f" (first: t-{at_risk[0]['id']} {at_risk[0]['reason']})" if at_risk else ""),
+        f"AT RISK    {len(at_risk)} failed/moved{risk_detail}",
         f"UNREAD     {wc['unread_and_reserved']}/10 · oldest {wc['oldest_unread_min']} min",
         f"CLAIMS     {stale_n} STALE · {ok_n} valid",
         f"CAPACITY   {ram_txt}" + (f" · alerts: {', '.join(cap_parts[:3])}" if cap_parts else " · nominal"),
@@ -397,7 +830,7 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                 results = _run_wave_parallel(root, int(args.get("max") or 4), full=bool(args.get("full")))
                 return compact("run", ok=bool(results) and all(r["ok"] for r in results),
                                summary=f"executed {len(results)} task(s)", extra={"results": results})
-            spec = {
+            spec: dict[str, Any] = {
                 "prompt": args.get("prompt", ""),
                 "cwd": str(Path(args.get("cwd") or Path.cwd()).resolve()),
                 "write": bool(args.get("write")),
@@ -411,29 +844,31 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                 "red_first": bool(args.get("red_first")),
                 "not_vendor": args.get("not_vendor"),
                 "not_vendor_of": args.get("not_vendor_of"),
+                "resumable": bool(args.get("resumable")),
+                "live_steer": bool(args.get("live_steer")),
             }
-            tid = store.add_task(spec, after=args.get("after"), parent=args.get("parent"))
+            if "resume_ref" in args and args["resume_ref"] is not None:
+                spec["resume_ref"] = args["resume_ref"]
+            due_ms = (now_ms() + int(float(args["due_min"]) * 60000)) if args.get("due_min") is not None else None
+            tid = store.add_task(spec, after=args.get("after"), parent=args.get("parent"), due=due_ms)
             return execute_task(store, tid, root, full=bool(args.get("full")))
 
         if verb == "task":
             action = args.get("action") or "list"
             if action == "add":
                 spec = {
-                    "title": args.get("title"),
-                    "prompt": args.get("prompt", ""),
+                    "title": args.get("title"), "prompt": args.get("prompt", ""),
                     "cwd": str(Path(args.get("cwd") or Path.cwd()).resolve()),
-                    "write": bool(args.get("write")),
-                    "check": args.get("check"),
-                    "cli": args.get("cli"),
-                    "account": args.get("account"),
-                    "model": args.get("model"),
-                    "effort": args.get("effort"),
-                    "role": args.get("role") or "maker",
-                    "not_vendor": args.get("not_vendor"),
+                    "write": bool(args.get("write")), "check": args.get("check"),
+                    "cli": args.get("cli"), "account": args.get("account"),
+                    "model": args.get("model"), "effort": args.get("effort"),
+                    "role": args.get("role") or "maker", "not_vendor": args.get("not_vendor"),
                     "not_vendor_of": args.get("not_vendor_of"),
+                    "resumable": bool(args.get("resumable")), "live_steer": bool(args.get("live_steer")),
                 }
+                due_ms = (now_ms() + int(float(args["due_min"]) * 60000)) if args.get("due_min") is not None else None
                 tid = store.add_task(spec, after=args.get("after"), parent=args.get("parent"),
-                                     priority=int(args.get("priority") or 0))
+                                     priority=int(args.get("priority") or 0), due=due_ms)
                 return compact("task", ok=True, task=tid, state="queued", summary=f"added task t-{tid}")
             if action == "import":
                 fp = Path(str(args.get("title") or args.get("file") or ""))
@@ -443,19 +878,280 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                 return compact("task", ok=True, summary=f"imported {len(ids)} task(s)", extra={"task_ids": ids})
             if action == "requeue":
                 tid = int(args["title"])
+                trow = store.get_task(tid)
+                if not trow:
+                    return compact("task", ok=False, task=tid, summary=f"task {tid} not found")
+                if trow["state"] == "running":
+                    return compact("task", ok=False, task=tid, state="running", summary=f"refused: t-{tid} is running")
+                if trow["state"] == "unknown" and bool((trow["spec"] or {}).get("side_effects")):
+                    return compact("task", ok=False, task=tid, state="unknown", summary=f"refused: t-{tid} has indeterminate side effects (reconcile first)")
                 store.set_task_state(tid, "queued", reason="requeued by operator")
                 return compact("task", ok=True, task=tid, state="queued", summary=f"requeued t-{tid}")
+            if action == "reconcile":
+                tid = int(args["title"])
+                trow = store.get_task(tid)
+                if not trow:
+                    return compact("task", ok=False, task=tid, summary=f"task {tid} not found")
+                if trow["state"] != "unknown":
+                    return compact("task", ok=False, task=tid, state=trow["state"], summary=f"t-{tid} is {trow['state']}, not unknown")
+                with store.tx() as conn:
+                    conn.execute(
+                        "DELETE FROM lease WHERE holder IN (SELECT id FROM attempt WHERE task = ?)", (tid,)
+                    )
+                    store.append_event("task.reconciled", {"requeue": bool(args.get("requeue"))}, task_id=tid, conn=conn)
+                new_st = "queued" if args.get("requeue") else "held"
+                store.set_task_state(tid, new_st, reason="reconciled by operator")
+                return compact("task", ok=True, task=tid, state=new_st, summary=f"reconciled t-{tid} -> {new_st}")
             if action == "ack":
                 tid = int(args["title"])
-                store.set_task_state(tid, "done", reason="acknowledged by operator")
+                delegate_write = False
+                with store.tx() as conn:
+                    tr = conn.execute("SELECT state, spec_json FROM task WHERE id = ?", (tid,)).fetchone()
+                    if not tr:
+                        return compact("task", ok=False, task=tid, summary=f"task {tid} not found")
+                    st_cur = str(tr["state"])
+                    if st_cur in ("cancelled", "running", "held"):
+                        return compact("task", ok=False, task=tid, state=st_cur, summary=f"refused: cannot ack t-{tid} in state {st_cur}")
+                    sp = json.loads(tr["spec_json"]) if tr["spec_json"] else {}
+                    if bool(sp.get("write")):
+                        if st_cur != "ready":
+                            return compact("task", ok=False, task=tid, state=st_cur, summary=f"refused: cannot ack unchecked write task t-{tid} (run gate)")
+                        delegate_write = True
+                    else:
+                        conn.execute(
+                            "UPDATE task SET state = 'done', reason = 'acknowledged by operator' WHERE id = ? AND state NOT IN ('cancelled','running','held')",
+                            (tid,),
+                        )
+                        store.append_event("task.state", {"state": "done", "reason": "acknowledged by operator"}, task_id=tid, conn=conn)
+                if delegate_write:
+                    return dispatch_verb("task", {"action": "accept", "title": str(tid), "cwd": args.get("cwd")}, state_root=root)
                 return compact("task", ok=True, task=tid, state="done", summary=f"acknowledged t-{tid}")
+            if action == "stop":
+                tid = int(args["title"])
+                trow = store.get_task(tid)
+                if not trow:
+                    return compact("task", ok=False, task=tid, summary=f"task {tid} not found")
+                note_txt = str(args.get("resume") or args.get("prompt") or "").strip()
+                want_resume = args.get("resume") is not None
+                want_fresh = bool(args.get("fresh"))
+                if want_resume and not _recover_prev_session(store, trow).get("session_id"):
+                    return compact("task", ok=False, task=tid, state=trow["state"], summary=f"refused: t-{tid} has no recorded session_id to resume")
+                mode = "resume" if want_resume else ("fresh" if want_fresh else "hold")
+                # Atomically persist disposition + enqueue interrupt ONLY on a live attempt
+                aid: int | None = None
+                with store.tx() as conn:
+                    att = conn.execute("SELECT id FROM attempt WHERE task = ? AND ended IS NULL ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+                    if att:
+                        aid = int(att["id"])
+                        conn.execute("UPDATE attempt SET after_stop = ? WHERE id = ? AND ended IS NULL",
+                                     (json.dumps({"mode": mode, "note": note_txt}), aid))
+                        cur = conn.execute(
+                            "INSERT INTO control(task, attempt, kind, sender, body, status, created) VALUES (?, ?, 'interrupt', 'operator', ?, 'pending', ?)",
+                            (tid, aid, note_txt, now_ms()),
+                        )
+                        store.append_event("control.queued", {"control_id": int(cur.lastrowid), "kind": "interrupt"}, task_id=tid, conn=conn)
+                    else:
+                        tr_cur = conn.execute("SELECT state FROM task WHERE id = ?", (tid,)).fetchone()
+                        if tr_cur and tr_cur["state"] == "running":
+                            return compact("task", ok=False, task=tid, state="running", summary=f"refused: t-{tid} is finishing commit/gate; wait briefly and retry stop")
+                if aid is not None:
+                    deadline = time.monotonic() + 3.0
+                    chk_a = None
+                    cur_t = None
+                    while time.monotonic() < deadline:
+                        chk_a = store.query_one("SELECT ended, after_stop FROM attempt WHERE id = ?", (aid,))
+                        cur_t = store.get_task(tid)
+                        if chk_a and chk_a["ended"] is not None and chk_a["after_stop"] is None and (cur_t is None or cur_t["state"] != "running"):
+                            break
+                        time.sleep(0.05)
+                    chk_a = store.query_one("SELECT ended, after_stop FROM attempt WHERE id = ?", (aid,))
+                    cur_t = store.get_task(tid)
+                    if not chk_a or chk_a["ended"] is None or chk_a["after_stop"] is not None or (cur_t and cur_t["state"] == "running"):
+                        return compact("task", ok=False, task=tid, state="running", summary=f"stop requested for t-{tid}; worker still shutting down")
+                wt = Path(trow["worktree"]) if trow.get("worktree") else None
+                known_d, lines_d = dirty_status_checked(wt) if (wt and wt.exists()) else (True, [])
+                d_files = len(lines_d) if known_d else int(trow.get("dirty_files") or 0)
+                if aid is None:
+                    if want_fresh:
+                        def _clear_f(sp: dict[str, Any]) -> None:
+                            sp.pop("resume", None)
+                            sp.pop("resume_ref", None)
+                        with store.tx() as conn:
+                            _update_task_spec(store, tid, _clear_f, conn=conn)
+                            conn.execute("UPDATE task SET dirty_files = ? WHERE id = ?", (d_files, tid))
+                        msg = note_txt or (f"Fresh attempt; inspect {d_files} unverified dirty file(s) on disk." if d_files else "")
+                        if msg:
+                            send_message(store, "operator", tid, msg[:MAX_MESSAGE_CHARS])
+                        store.set_task_state(tid, "queued", reason="stopped and requeued fresh")
+                        return compact("task", ok=True, task=tid, state="queued", summary=f"stopped t-{tid} -> fresh queued (dirty={d_files})", extra={"dirty_files": d_files})
+                    if want_resume:
+                        with store.tx() as conn:
+                            _update_task_spec(store, tid, lambda sp: sp.__setitem__("resume", True), conn=conn)
+                            conn.execute("UPDATE task SET dirty_files = ? WHERE id = ?", (d_files, tid))
+                        if note_txt:
+                            send_message(store, "operator", tid, note_txt[:MAX_MESSAGE_CHARS])
+                        store.set_task_state(tid, "queued", reason="stopped and requeued resume")
+                        return compact("task", ok=True, task=tid, state="queued", summary=f"stopped t-{tid} -> resume queued (dirty={d_files})", extra={"dirty_files": d_files})
+                    store.set_task_state(tid, "held", reason="stopped by operator")
+                    return compact("task", ok=True, task=tid, state="held", summary=f"stopped t-{tid} (dirty={d_files})", extra={"dirty_files": d_files})
+                cur_t = store.get_task(tid)
+                cur_st = cur_t["state"] if cur_t else mode
+                return compact("task", ok=True, task=tid, state=cur_st, summary=f"stopped t-{tid} -> {cur_st} (dirty={d_files})", extra={"dirty_files": d_files})
+            if action == "cancel":
+                tid = int(args["title"])
+                info = _cancel_task(store, tid, str(args.get("reason") or "cancelled by operator"))
+                return compact("task", ok=True, task=tid, state="cancelled",
+                               summary=f"cancelled t-{tid} (mail={info['cancelled_mail']}, blocked={len(info['blocked_dependents'])})", extra=info)
+            if action == "assign":
+                tid = int(args["title"])
+                updates = {k: args[k] for k in ("cli", "account", "model", "effort") if args.get(k) is not None}
+                if not updates:
+                    return compact("task", ok=False, task=tid, summary="assign requires at least one of --cli, --account, --model, --effort")
+                with store.tx() as conn:
+                    tr = conn.execute("SELECT state, spec_json FROM task WHERE id = ?", (tid,)).fetchone()
+                    if not tr:
+                        return compact("task", ok=False, task=tid, summary=f"task {tid} not found")
+                    if tr["state"] == "running":
+                        return compact("task", ok=False, task=tid, state="running", summary=f"refused: t-{tid} is running (stop it before reassign)")
+                    spec = json.loads(tr["spec_json"]) if tr["spec_json"] else {}
+                    if ("cli" in updates and updates["cli"] != spec.get("cli")) or ("account" in updates and updates["account"] != spec.get("account")):
+                        spec.pop("resume", None)
+                        spec.pop("resume_ref", None)
+                    spec.update(updates)
+                    conn.execute("UPDATE task SET spec_json = ? WHERE id = ?", (json.dumps(spec), tid))
+                    store.append_event("task.reassigned", updates, task_id=tid, conn=conn)
+                    st_val = str(tr["state"])
+                return compact("task", ok=True, task=tid, state=st_val, summary=f"reassigned t-{tid} -> {spec.get('account') or spec.get('cli') or 'auto'}")
+            if action == "hold":
+                target = str(args["title"])
+                reason = str(args.get("reason") or "operator hold")
+                # Numeric existing task ID holds THAT task (unless --quota-brake explicitly targets an account)
+                if not args.get("quota_brake") and target.isdigit():
+                    tid = int(target)
+                    with store.tx() as conn:
+                        tr = conn.execute("SELECT state FROM task WHERE id = ?", (tid,)).fetchone()
+                        if tr:
+                            if tr["state"] == "running":
+                                return compact("task", ok=False, task=tid, state="running", summary=f"refused: t-{tid} is running (use task stop {tid})")
+                            conn.execute("UPDATE task SET state = 'held', reason = ? WHERE id = ?", (f"MANUAL_REQUIRED: {reason}", tid))
+                            store.append_event("task.state", {"state": "held", "reason": f"MANUAL_REQUIRED: {reason}"}, task_id=tid, conn=conn)
+                            return compact("task", ok=True, task=tid, state="held", summary=f"held task t-{tid}: {reason}")
+                if args.get("quota_brake"):
+                    until_min = 60.0 if args.get("until_min") is None else float(args["until_min"])
+                    until_ms = now_ms() + int(until_min * 60000)
+                    hid = add_quota_brake(store, target, reason, until_ms, args.get("substitute"))
+                    return compact("task", ok=True, summary=f"hold#{hid} quota_brake on {target} -> {args.get('substitute')}", extra={"hold_id": hid})
+                until_min = 240.0 if args.get("until_min") is None else float(args["until_min"])
+                review_at = now_ms() + int(until_min * 60000)
+                hid = add_safety_hold(store, target, reason, str(args.get("owner") or "operator"), review_at)
+                return compact("task", ok=True, summary=f"hold#{hid} safety_hold on {target}", extra={"hold_id": hid})
+            if action == "release":
+                hid = int(args["title"])
+                ok_rel = release_hold(store, hid)
+                return compact("task", ok=ok_rel, summary=f"released hold#{hid}" if ok_rel else f"hold#{hid} not active")
+            if action == "reply":
+                tid = int(args["title"])
+                trow = store.get_task(tid)
+                if not trow:
+                    return compact("task", ok=False, task=tid, summary=f"task {tid} not found")
+                body = str(args.get("prompt") or args.get("body") or args.get("reason") or "").strip()
+                if not body:
+                    return compact("task", ok=False, task=tid, summary="reply text required")
+                rev = store.increment_ruling_rev(tid, body)
+                if args.get("cancel"):
+                    info = _cancel_task(store, tid, f"ruling#{rev}: cancelled")
+                    return compact("task", ok=True, task=tid, state="cancelled", summary=f"reply ruling#{rev} cancelled t-{tid}", extra={**info, "ruling_rev": rev})
+                send_message(store, "operator", tid, body[:MAX_MESSAGE_CHARS])
+                if args.get("approve_once"):
+                    with store.tx() as conn:
+                        raw_sp = conn.execute("SELECT spec_json FROM task WHERE id = ?", (tid,)).fetchone()
+                        sp = json.loads(raw_sp["spec_json"]) if raw_sp else {}
+                        sp["paid_consent"] = True
+                        sp["paid_consent_once"] = True
+                        conn.execute("UPDATE task SET spec_json = ? WHERE id = ?", (json.dumps(sp), tid))
+                if args.get("requeue") or args.get("approve_once"):
+                    new_st = _set_state_if_not_cancelled(store, tid, "queued", reason=f"ruling#{rev}")
+                else:
+                    with store.tx() as conn:
+                        conn.execute("UPDATE task SET reason = ? WHERE id = ?", (f"ruling#{rev}", tid))
+                        tr_now = conn.execute("SELECT state FROM task WHERE id = ?", (tid,)).fetchone()
+                        new_st = str(tr_now["state"]) if tr_now else trow["state"]
+                return compact("task", ok=True, task=tid, state=new_st, summary=f"reply ruling#{rev} -> t-{tid} ({new_st})", extra={"ruling_rev": rev})
+            if action == "accept":
+                tid = int(args["title"])
+                with store.tx() as conn:
+                    tr = conn.execute("SELECT state, head, ruling_rev, spec_json FROM task WHERE id = ?", (tid,)).fetchone()
+                    if not tr:
+                        return compact("task", ok=False, task=tid, summary=f"task {tid} not found")
+                    sp = json.loads(tr["spec_json"])
+                    if tr["state"] == "done" and not bool(sp.get("write")):
+                        return compact("task", ok=True, task=tid, state="done", summary=f"accepted read-only t-{tid}")
+                    if tr["state"] != "ready":
+                        return compact("task", ok=False, task=tid, state=tr["state"], summary=f"refused: t-{tid} is {tr['state']}, expected ready")
+                    att = conn.execute("SELECT id, head, ended, error FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+                    if not att or att["ended"] is None or att["error"] is not None or not att["head"] or att["head"] != tr["head"]:
+                        return compact("task", ok=False, task=tid, state=tr["state"], summary=f"refused: t-{tid} lacks clean completed attempt on head")
+                    rec = conn.execute(
+                        "SELECT id, exit_code, ruling_rev FROM gate_receipt WHERE attempt = ? AND stage = 'head_green' AND sha = ? ORDER BY id DESC LIMIT 1",
+                        (int(att["id"]), att["head"]),
+                    ).fetchone()
+                    if not rec or int(rec["exit_code"]) != 0:
+                        return compact("task", ok=False, task=tid, state=tr["state"], summary=f"refused: t-{tid} lacks verified exit-0 gate receipt")
+                    if int(rec["ruling_rev"] or 0) != int(tr["ruling_rev"] or 0):
+                        return compact("task", ok=False, task=tid, state=tr["state"], summary=f"refused: t-{tid} invalidated by newer ruling (re-run gate)")
+                    conn.execute("UPDATE task SET state = 'done', reason = ? WHERE id = ?", (f"accepted receipt#{rec['id']}", tid))
+                    store.append_event("task.state", {"state": "done", "reason": f"accepted receipt#{rec['id']}"}, task_id=tid, conn=conn)
+                    return compact("task", ok=True, task=tid, state="done", head=att["head"], gate_passed=True, summary=f"accepted t-{tid} (receipt#{rec['id']})")
+            if action == "due":
+                tid = int(args["title"])
+                due_min = 60.0 if args.get("due_min") is None else float(args["due_min"])
+                due_ms = now_ms() + int(due_min * 60000)
+                moves = store.update_task_due(tid, due_ms)
+                return compact("task", ok=True, task=tid, summary=f"updated due for t-{tid} (date_moves={moves})", extra={"date_moves": moves})
+            if action != "list":
+                return compact("task", ok=False, summary=f"unknown task action: {action!r}")
             rows = store.query("SELECT id, state, priority, head, reason FROM task ORDER BY id DESC LIMIT 50")
             return compact("task", ok=True, summary=f"{len(rows)} task(s)", extra={"tasks": [dict(r) for r in rows]})
 
         if verb == "send":
-            mid = send_message(store, str(args.get("sender") or "operator"),
-                               int(args["recipient"]), str(args["body"]), due=args.get("due"))
-            return compact("send", ok=True, task=int(args["recipient"]), summary=f"sent m{mid} to t-{args['recipient']}")
+            tid = int(args["recipient"])
+            body = str(args["body"]).strip()
+            if not body:
+                return compact("send", ok=False, task=tid, summary="message body must be non-empty")
+            if len(body) > MAX_MESSAGE_CHARS:
+                return compact("send", ok=False, task=tid, summary=f"message body exceeds {MAX_MESSAGE_CHARS} chars")
+            sender = str(args.get("sender") or "operator")
+            if args.get("now"):
+                att = store.query_one("SELECT id, steer_mode FROM attempt WHERE task = ? AND ended IS NULL ORDER BY id DESC LIMIT 1", (tid,))
+                if att:
+                    sm = str(att["steer_mode"] or "none")
+                    if sm not in ("live", "next_turn"):
+                        return compact("send", ok=False, task=tid,
+                                       summary=f"refused: active attempt steer_mode={sm} (use task stop --resume)",
+                                       extra={"delivery": f"refused: steer_mode={sm}"})
+                    cid = store.queue_control(tid, "steer", body, sender=sender, attempt_id=int(att["id"]), require_live_attempt=True)
+                    if cid is None:
+                        mid = send_message(store, sender, tid, body, due=args.get("due"))
+                        return compact("send", ok=True, task=tid, summary=f"m{mid} -> t-{tid}: waits for next turn", extra={"delivery": "waits for next turn"})
+                    deadline = time.monotonic() + 2.0
+                    c_row = None
+                    while time.monotonic() < deadline:
+                        c_row = store.get_control(cid)
+                        if c_row and c_row["status"] != "pending":
+                            break
+                        time.sleep(0.05)
+                    st_val = c_row["status"] if c_row else "pending"
+                    if st_val == "joined":
+                        deliv, ok_s = "joined this turn", True
+                    elif st_val == "next_turn":
+                        deliv, ok_s = "waits for next turn", True
+                    elif st_val == "refused":
+                        deliv, ok_s = f"refused: {c_row.get('reason') or 'rejected'}", False
+                    else:
+                        deliv, ok_s = "queued (pending pickup)", False
+                    return compact("send", ok=ok_s, task=tid, summary=f"c{cid} -> t-{tid}: {deliv}", extra={"delivery": deliv, "control_id": cid})
+            mid = send_message(store, sender, tid, body, due=args.get("due"))
+            return compact("send", ok=True, task=tid, summary=f"m{mid} -> t-{tid}: waits for next turn", extra={"delivery": "waits for next turn"})
 
         if verb == "gate":
             if args.get("claim_id") is not None:
@@ -481,19 +1177,31 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                 return compact("gate", ok=res["ok"], task=int(args["task"]), head=res.get("head"),
                                gate_passed=res["ok"], summary=res.get("reason") or f"merged into {res.get('target')}")
             tid = int(args["task"])
+            trow = store.get_task(tid)
             att = store.query_one("SELECT id, head FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1", (tid,))
             if not att or not att["head"]:
                 return compact("gate", ok=False, task=tid, summary=f"no committed attempt for t-{tid}")
-            argv = _split_check(args.get("check"))
+            argv = _split_check(args.get("check") or ((trow["spec"] or {}).get("check") if trow else None))
             if not argv:
                 return compact("gate", ok=False, task=tid, summary="--check required")
-            # Run manual gate inside a clean detached checkout of the exact recorded SHA!
             repo = Path(args.get("cwd") or Path.cwd()).resolve()
             wt, _, _ = create_worktree(repo, root, f"gate-t{tid}", base_ref=att["head"], detached=True)
             try:
                 chk = run_check(store, int(att["id"]), argv, wt, root / "logs", sha=att["head"])
             finally:
                 remove_worktree(repo, wt, force=True)
+            # Passing standalone gate on exact task head promotes 'unverified' -> 'ready' atomically
+            if chk["passed"]:
+                with store.tx() as conn:
+                    tr = conn.execute("SELECT state, head, ruling_rev FROM task WHERE id = ?", (tid,)).fetchone()
+                    la = conn.execute("SELECT id FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+                    rr = conn.execute("SELECT ruling_rev FROM gate_receipt WHERE id = ?", (int(chk["receipt_id"]),)).fetchone()
+                    if (tr and tr["state"] == "unverified" and tr["head"] == chk["sha"]
+                            and la and int(la["id"]) == int(att["id"])
+                            and rr and int(rr["ruling_rev"] or 0) == int(tr["ruling_rev"] or 0)):
+                        conn.execute("UPDATE task SET state = 'ready', reason = ? WHERE id = ? AND state = 'unverified'",
+                                     (f"gate receipt#{chk['receipt_id']}", tid))
+                        store.append_event("task.state", {"state": "ready", "head": chk["sha"], "reason": f"gate receipt#{chk['receipt_id']}"}, task_id=tid, conn=conn)
             return compact("gate", ok=chk["passed"], task=tid, exit_code=chk["exit_code"],
                            head=chk["sha"], gate_passed=chk["passed"],
                            summary=f"check exit={chk['exit_code']}", log_path=chk["log_path"])
@@ -523,12 +1231,32 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
             if args.get("show") is not None:
                 tid = int(args["show"])
                 cp_text = store.render_checkpoint(tid)
+                extra = {"checkpoint": cp_text} if args.get("full") else {"checkpoint_bytes": len(cp_text.encode("utf-8"))}
+                if args.get("events"):
+                    extra["events"] = store.list_events(tid, limit=int(args["events"]))
                 return compact("status", ok=True, task=tid,
                                summary=f"checkpoint t-{tid} ({len(cp_text.encode('utf-8'))}B)",
-                               extra={"checkpoint": cp_text} if args.get("full") else {"checkpoint_bytes": len(cp_text.encode("utf-8"))})
+                               extra=extra)
+            seq = store.latest_event_seq()
             lines = cockpit_lines(store)
             unread = list_unread(store)
+            since = args.get("since")
+            if since is not None:
+                ev_tasks = {int(r["task"]) for r in store.query("SELECT DISTINCT task FROM event WHERE seq > ? AND task IS NOT NULL", (int(since),))}
+                active_rows = store.query("SELECT * FROM task WHERE state IN ('running','held','unknown') OR (due IS NOT NULL AND due < ? AND state NOT IN ('done','cancelled')) ORDER BY id DESC", (now_ms(),))
+                all_ids = ev_tasks | {int(r["id"]) for r in active_rows}
+                rows = [store.query_one("SELECT * FROM task WHERE id = ?", (i,)) for i in sorted(all_ids, reverse=True)]
+                t_recs = [task_status_record(store, r) for r in rows if r is not None]
+            else:
+                rows = store.query(
+                    """SELECT * FROM task WHERE state IN ('running','held','unknown','failed','ready','unverified','queued')
+                       ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'held' THEN 1 WHEN 'unknown' THEN 2 WHEN 'failed' THEN 3 WHEN 'queued' THEN 4 ELSE 5 END, id DESC LIMIT 25"""
+                )
+                t_recs = [
+                    r_rec for r_rec in (task_status_record(store, r) for r in rows)
+                    if r_rec["state"] != "queued" or r_rec.get("eligible_accounts") == 0
+                ]
             return compact("status", ok=True, summary="\n".join(lines),
-                           extra={"lines": lines, "unread_mail": len(unread)})
+                           extra={"lines": lines, "unread_mail": len(unread), "store_event_seq": seq, "tasks": t_recs})
 
         return compact(verb, ok=False, summary=f"unknown verb: {verb}")

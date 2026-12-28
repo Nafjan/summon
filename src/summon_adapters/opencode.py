@@ -13,10 +13,12 @@ from summon_adapters.base import (
     AuthStatus,
     ParsedTurn,
     QuotaWindow,
+    StreamEvent,
     TurnCommand,
     TurnRequest,
     canonical_vendor,
     truncate_summary,
+    validate_resume_ref,
     validate_selector,
 )
 from summon_core.proc import run_flags
@@ -40,12 +42,16 @@ class OpenCodeAdapter:
     supports_read_only = True
     isolation_level = "experimental"
     home_env_var = "XDG_CONFIG_HOME"
+    steer_mode = "stop_resume"
 
     def build_command(self, req: TurnRequest) -> TurnCommand:
         exe = shutil.which("opencode") or "opencode"
         model = validate_selector(req.model, "model")
         effort = validate_selector(req.effort, "effort")
+        sid = validate_resume_ref(req.resume_ref)
         argv = [exe, "run", "--format", "json", "--pure", "--dir", req.cwd]
+        if sid:
+            argv.extend(["-s", sid])
         if model:
             argv.extend(["--model", model])
         if effort:
@@ -67,9 +73,32 @@ class OpenCodeAdapter:
             env["XDG_STATE_HOME"] = str(base / "state")
         return TurnCommand(argv=argv, env=env, stdin_text=req.prompt)
 
+    def parse_event(self, line: str) -> StreamEvent | None:
+        s = line.strip()
+        if not s.startswith("{"):
+            return None
+        try:
+            ev = json.loads(s)
+        except ValueError:
+            return None
+        if not isinstance(ev, dict):
+            return None
+        sid = str(ev["sessionID"]) if isinstance(ev.get("sessionID"), str) and ev["sessionID"] else None
+        part = ev.get("part") if isinstance(ev.get("part"), dict) else ev
+        model = part.get("model") or ev.get("model") or part.get("modelID") or ev.get("modelID")
+        model = str(model).strip() if isinstance(model, str) and model.strip() else None
+        if ev.get("type") == "error":
+            return StreamEvent("error", session_id=sid, model=model, is_error=True, error_kind="provider_error")
+        if part.get("type") == "text" and isinstance(part.get("text"), str):
+            return StreamEvent("text", session_id=sid, model=model, text=part["text"])
+        if sid or model:
+            return StreamEvent("init", session_id=sid, model=model)
+        return StreamEvent("other")
+
     def parse_output(self, stdout: str, stderr: str, exit_code: int) -> ParsedTurn:
         text_parts: list[str] = []
         served_model: str | None = None
+        sid: str | None = None
         proof = "absent"
         usage: dict[str, Any] = {}
         is_err = exit_code != 0
@@ -84,6 +113,8 @@ class OpenCodeAdapter:
                 continue
             if not isinstance(ev, dict):
                 continue
+            if not sid and isinstance(ev.get("sessionID"), str) and ev["sessionID"]:
+                sid = ev["sessionID"]
             part = ev.get("part") if isinstance(ev.get("part"), dict) else ev
             if part.get("type") == "text" and isinstance(part.get("text"), str):
                 text_parts.append(part["text"])
@@ -110,7 +141,7 @@ class OpenCodeAdapter:
         return ParsedTurn(
             ok=not is_err, text=full_text, summary=truncate_summary(full_text),
             served_model=served_model, served_vendor=canonical_vendor(served_model),
-            proof=proof, error_kind=err_kind, usage=usage,
+            proof=proof, error_kind=err_kind, usage=usage, session_id=sid,
         )
 
     def probe_auth(self, account_home: str | None = None) -> AuthStatus:

@@ -30,6 +30,7 @@ def run_check(
     expect_nonzero: bool = False,
     require_clean: bool = True,
     timeout_s: float = 300.0,
+    ruling_rev: int | None = None,
 ) -> dict[str, Any]:
     """Execute check argv (shell=False) on a verified clean commit SHA and write receipt."""
     if not argv:
@@ -39,6 +40,16 @@ def run_check(
     actual_sha = git_head(cwd)
     if sha and sha != actual_sha:
         raise ValueError(f"checkout SHA mismatch: expected {sha[:12]}, got {actual_sha[:12]}")
+
+    # Capture ruling_rev BEFORE check (caller can pass admission-time rev so mid-turn rulings invalidate receipt)
+    if ruling_rev is not None:
+        pre_rev = int(ruling_rev)
+    else:
+        pre_row = store.query_one(
+            "SELECT t.ruling_rev FROM task t JOIN attempt a ON a.task = t.id WHERE a.id = ?",
+            (int(attempt_id),),
+        )
+        pre_rev = int(pre_row["ruling_rev"] or 0) if pre_row else 0
 
     logs_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -69,15 +80,15 @@ def run_check(
     log_path.write_bytes(raw_bytes)
     with store.tx() as conn:
         cur = conn.execute(
-            """INSERT INTO gate_receipt(attempt, stage, sha, argv_json, exit_code, log_sha256, at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (int(attempt_id), stage, actual_sha, canonical_json(argv), rc, log_sha, ts),
+            """INSERT INTO gate_receipt(attempt, stage, sha, argv_json, exit_code, log_sha256, at, ruling_rev)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (int(attempt_id), stage, actual_sha, canonical_json(argv), rc, log_sha, ts, pre_rev),
         )
         rid = int(cur.lastrowid)
         att = conn.execute("SELECT task FROM attempt WHERE id = ?", (int(attempt_id),)).fetchone()
         store.append_event(
             "gate.receipt",
-            {"receipt_id": rid, "stage": stage, "sha": actual_sha, "exit": rc, "log_sha256": log_sha},
+            {"receipt_id": rid, "stage": stage, "sha": actual_sha, "exit": rc, "log_sha256": log_sha, "ruling_rev": pre_rev},
             task_id=int(att["task"]) if att else None,
             conn=conn,
         )
@@ -146,7 +157,7 @@ def merge_gate(
         return {"ok": False, "reason": "task has no recorded head SHA"}
 
     receipt = store.query_one(
-        """SELECT r.id, r.sha, r.exit_code, r.attempt
+        """SELECT r.id, r.sha, r.exit_code, r.attempt, r.ruling_rev
            FROM gate_receipt r JOIN attempt a ON a.id = r.attempt
            WHERE a.task = ? AND r.stage = 'head_green' AND a.ended IS NOT NULL
            ORDER BY r.id DESC LIMIT 1""",
@@ -154,6 +165,8 @@ def merge_gate(
     )
     if not receipt or receipt["exit_code"] != 0 or receipt["sha"] != task["head"]:
         return {"ok": False, "reason": "missing passing head_green receipt on exact head SHA"}
+    if int(receipt["ruling_rev"] or 0) != int(task.get("ruling_rev") or 0):
+        return {"ok": False, "reason": "passing receipt invalidated by newer ruling (re-run gate)"}
 
     if require_independent_review:
         review = store.query_one(
@@ -201,18 +214,40 @@ def merge_gate(
         anc = _git(["merge-base", "--is-ancestor", old_target, new_sha], repo_cwd, check=False)
         if anc.returncode != 0:
             return {"ok": False, "reason": "non-fast-forward target update rejected"}
-        if checked == target_branch:
-            ff = _git(["merge", "--ff-only", new_sha], repo_cwd, check=False)
-            if ff.returncode != 0:
-                return {"ok": False, "reason": f"fast-forward failed: {ff.stderr.strip()}"}
-        else:
-            upd = _git(["update-ref", ref_name, new_sha, old_target], repo_cwd, check=False)
-            if upd.returncode != 0:
-                return {"ok": False, "reason": f"atomic update-ref failed (target moved): {upd.stderr.strip()}"}
+        # Re-validate state, head, latest attempt, receipt & ruling_rev inside BEGIN IMMEDIATE right before ref update!
+        with store.tx() as conn:
+            tr = conn.execute("SELECT state, head, ruling_rev FROM task WHERE id = ?", (int(task_id),)).fetchone()
+            if not tr or tr["state"] not in ("ready", "done") or tr["head"] != task["head"]:
+                return {"ok": False, "reason": "task state or head changed during prospective merge"}
+            if int(tr["ruling_rev"] or 0) != int(receipt["ruling_rev"] or 0):
+                return {"ok": False, "reason": "new ruling arrived during prospective merge"}
+            la = conn.execute("SELECT id, ended, error FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1", (int(task_id),)).fetchone()
+            if not la or la["ended"] is None or la["error"] is not None or int(la["id"]) != int(receipt["attempt"]):
+                return {"ok": False, "reason": "attempt changed during prospective merge"}
+            cur_rec = conn.execute(
+                "SELECT id, sha, exit_code, ruling_rev FROM gate_receipt WHERE attempt = ? AND stage = 'head_green' ORDER BY id DESC LIMIT 1",
+                (int(la["id"]),),
+            ).fetchone()
+            if (not cur_rec or int(cur_rec["id"]) != int(receipt["id"])
+                    or int(cur_rec["exit_code"]) != 0
+                    or cur_rec["sha"] != task["head"]
+                    or int(cur_rec["ruling_rev"] or 0) != int(tr["ruling_rev"] or 0)):
+                return {"ok": False, "reason": "latest head_green receipt changed or failed during prospective merge"}
+            if checked == target_branch:
+                ff = _git(["merge", "--ff-only", new_sha], repo_cwd, check=False)
+                if ff.returncode != 0:
+                    return {"ok": False, "reason": f"fast-forward failed: {ff.stderr.strip()}"}
+            else:
+                upd = _git(["update-ref", ref_name, new_sha, old_target], repo_cwd, check=False)
+                if upd.returncode != 0:
+                    return {"ok": False, "reason": f"atomic update-ref failed (target moved): {upd.stderr.strip()}"}
+            conn.execute("UPDATE task SET state = 'done', head = ?, reason = ? WHERE id = ?",
+                         (new_sha, f"merged into {target_branch}", int(task_id)))
+            store.append_event("task.state", {"state": "done", "head": new_sha, "reason": f"merged into {target_branch}"},
+                               task_id=int(task_id), conn=conn)
     finally:
         remove_worktree(repo_cwd, wt_path, force=True)
 
-    store.set_task_state(task_id, "done", head=new_sha, reason=f"merged into {target_branch}")
     return {"ok": True, "head": new_sha, "target": target_branch, "receipt_id": int(receipt["id"])}
 
 

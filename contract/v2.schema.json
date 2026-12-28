@@ -33,7 +33,43 @@
       "reason": { "type": ["string", "null"] },
       "asked_model": { "type": ["string", "null"] },
       "cli_default_model": { "type": ["string", "null"] },
-      "warnings": { "type": "array", "items": { "type": "string" } }
+      "warnings": { "type": "array", "items": { "type": "string" } },
+      "delivery": { "type": "string", "enum": ["joined this turn", "waits for next turn", "queued (pending pickup)"] },
+      "resume_ref": { "type": ["string", "null"] },
+      "store_event_seq": { "type": "integer" },
+      "control_id": { "type": "integer" },
+      "tasks": { "type": "array", "items": { "$ref": "#/$defs/task_record" } }
+    }
+  },
+  "$defs": {
+    "task_record": {
+      "type": "object",
+      "required": ["id", "goal", "state", "phase"],
+      "properties": {
+        "id": { "type": "string" },
+        "goal": { "type": "string" },
+        "state": { "type": "string" },
+        "phase": { "type": "string" },
+        "age_s": { "type": "integer" },
+        "tool": { "type": "string" },
+        "child_alive": { "type": "boolean" },
+        "cli": { "type": "string" },
+        "account": { "type": "string" },
+        "model": { "type": "string" },
+        "served": { "type": "string" },
+        "effort": { "type": "string" },
+        "steer_mode": { "type": "string", "enum": ["live", "next_turn", "stop_resume", "none"] },
+        "resume_ref": { "type": "string" },
+        "worktree": { "type": "string" },
+        "head": { "type": "string" },
+        "dirty_files": { "type": "integer" },
+        "unread_mail": { "type": "integer" },
+        "due": { "type": "integer" },
+        "date_moves": { "type": "integer" },
+        "eligible_accounts": { "type": "integer" },
+        "why": { "type": "string" },
+        "next_actions": { "type": "array", "items": { "type": "string" } }
+      }
     }
   }
 }

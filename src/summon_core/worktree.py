@@ -40,6 +40,22 @@ def is_clean(cwd: Path) -> bool:
     return _git(["status", "--porcelain"], cwd).stdout.strip() == ""
 
 
+def dirty_status_checked(cwd: Path) -> tuple[bool, list[str]]:
+    """Return (known, lines) for `git status --porcelain` so failure never looks clean."""
+    if not cwd.exists():
+        return False, []
+    proc = _git(["status", "--porcelain"], cwd, check=False)
+    if proc.returncode != 0:
+        return False, []
+    return True, [ln for ln in proc.stdout.splitlines() if ln.strip()]
+
+
+def dirty_status(cwd: Path) -> list[str]:
+    """Return non-empty `git status --porcelain` lines, or [] if clean/unavailable."""
+    _, lines = dirty_status_checked(cwd)
+    return lines
+
+
 def changed_files(cwd: Path, base_sha: str) -> list[str]:
     out = _git(["diff", "-z", "--name-only", f"{base_sha}..HEAD"], cwd).stdout
     return sorted(p for p in out.split("\0") if p)
@@ -146,6 +162,11 @@ def gc_worktrees(
             "SELECT head FROM task WHERE head IS NOT NULL AND state IN ('queued','running','held','unknown','ready')"
         )
     }
+    live_worktrees = {
+        str(Path(r["worktree"]).resolve()) for r in store.query(
+            "SELECT worktree FROM task WHERE worktree IS NOT NULL AND state IN ('queued','running','held','unknown','ready')"
+        )
+    }
     removed: list[str] = []
     skipped: list[str] = []
     for item in list_worktrees(repo_cwd):
@@ -155,7 +176,7 @@ def gc_worktrees(
         p = Path(raw_path).resolve()
         if wt_base not in p.parents:
             continue
-        if f"worktree:{p}" in active_resources or not p.exists():
+        if f"worktree:{p}" in active_resources or str(p) in live_worktrees or not p.exists():
             skipped.append(str(p))
             continue
         if item.get("HEAD") in live_heads or not is_clean(p):

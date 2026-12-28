@@ -6,7 +6,7 @@ A multi-vendor council is just N parallel read-only tasks plus 1 synthesis task.
 summon task add pos-claude --cli claude --prompt-file question.md
 summon task add pos-codex  --cli codex  --prompt-file question.md
 summon task add pos-open   --cli opencode --prompt-file question.md
-summon task add synth --after 1 --after 2 --after 3 --cli claude \
+summon task add synth --role synth --after 1 --after 2 --after 3 --cli claude \
   --prompt "Synthesize agreements, sharp disagreements, and final recommendation."
 summon run --all --max 4
 ```

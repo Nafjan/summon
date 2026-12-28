@@ -385,3 +385,109 @@ def is_process_alive(pid: int | None, birth: str | None) -> bool:
     if birth is None:
         return True
     return current == birth
+
+
+def kill_pid_tree(pid: int | None, birth: str | None, *, grace_s: float = 1.5) -> bool:
+    """Terminate an orphaned process tree ONLY after verifying its OS birth token."""
+    if not pid or pid <= 0 or not birth or not is_process_alive(pid, birth):
+        return False
+    if _NT:
+        try:
+            res = subprocess.run(["taskkill", "/F", "/T", "/PID", str(int(pid))], capture_output=True, **run_flags())
+        except OSError:
+            return False
+        if res.returncode != 0:
+            return False
+        deadline = time.monotonic() + max(0.3, grace_s)
+        while time.monotonic() < deadline and is_process_alive(pid, birth):
+            time.sleep(0.05)
+        return not is_process_alive(pid, birth)
+    try:
+        pgid = os.getpgid(int(pid))
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        return not is_process_alive(pid, birth)
+    deadline = time.monotonic() + max(0.3, grace_s)
+    while time.monotonic() < deadline and is_process_alive(pid, birth):
+        time.sleep(0.05)
+    if is_process_alive(pid, birth):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+    kill_deadline = time.monotonic() + 0.3
+    while time.monotonic() < kill_deadline:
+        alive = is_process_alive(pid, birth)
+        pg_alive = False
+        if pgid == int(pid):
+            try:
+                os.killpg(pgid, 0)
+                pg_alive = True
+            except ProcessLookupError:
+                pg_alive = False
+            except OSError:
+                pg_alive = True
+        if not alive and not pg_alive:
+            return True
+        time.sleep(0.05)
+    if is_process_alive(pid, birth):
+        return False
+    if pgid == int(pid):
+        try:
+            os.killpg(pgid, 0)
+            return False
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+    return True
+
+
+def verify_descendants_dead(pid: int | None, birth: str | None, *, grace_s: float = 1.0) -> bool:
+    """Confirm no descendants survive after a leader process has already exited."""
+    if not pid or pid <= 0:
+        return True
+    if not birth:
+        return False
+    if _NT:
+        return False
+    if process_birth_token(int(pid)) is not None:
+        return False
+    pgid = int(pid)
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    deadline = time.monotonic() + max(0.2, grace_s)
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        time.sleep(0.05)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    kill_deadline = time.monotonic() + 0.3
+    while time.monotonic() < kill_deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        time.sleep(0.05)
+    return False

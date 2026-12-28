@@ -172,7 +172,8 @@ def run_gates() -> tuple[bool, list[str], dict[str, int]]:
     if set(mcp_names) != set(schema["mcp_tools"]):
         errors.append(f"MCP mismatch: got {mcp_names} vs expected {schema['mcp_tools']}")
 
-    mcp_bytes = len(json.dumps(resp, separators=(",", ":")).encode("utf-8"))
+    from summon_surfaces.mcp_server import serialize_rpc
+    mcp_bytes = len(serialize_rpc(resp).encode("utf-8"))
     if mcp_bytes >= MCP_RESPONSE_MAX_BYTES:
         errors.append(f"MCP tools/list serialized response is {mcp_bytes} bytes >= {MCP_RESPONSE_MAX_BYTES}")
     ring_loc["mcp_tools_list_bytes"] = mcp_bytes

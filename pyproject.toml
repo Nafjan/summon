@@ -25,6 +25,10 @@ packages = ["summon_core", "summon_adapters", "summon_setup", "summon_surfaces"]
 [tool.setuptools.package-data]
 summon_setup = ["catalog.json"]
 
+[tool.setuptools.data-files]
+"share/summon" = ["skills/summon/SKILL.md"]
+"share/summon/guides" = ["skills/summon/guides/*.md"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

@@ -21,6 +21,33 @@ MAX_NOTE_CHARS = 2000
 MAX_CHECKPOINT_BYTES = 8000
 MAX_MESSAGE_CHARS = 500
 WAL_RESET_SAFE_VERSION = (3, 51, 3)
+SCHEMA_REV = 3
+
+_CLAIM_STATUS_VIEW_SQL = """CREATE VIEW IF NOT EXISTS claim_status AS
+  SELECT c.id, c.receipt, c.sentence, c.scope_json, c.evidence_ref, c.evidence_sha256,
+         r.sha AS receipt_sha, r.exit_code, r.log_sha256, r.stage AS receipt_stage,
+         r.ruling_rev AS receipt_ruling_rev,
+         t.id AS task_id, t.head AS task_head, t.ruling_rev AS task_ruling_rev,
+         COALESCE(
+           r.stage = 'head_green'
+           AND r.exit_code = 0
+           AND r.sha = t.head
+           AND r.ruling_rev = t.ruling_rev
+           AND a.ended IS NOT NULL
+           AND a.error IS NULL
+           AND a.head = t.head
+           AND t.state IN ('ready', 'done')
+           AND a.id = (SELECT max(id) FROM attempt WHERE task = t.id)
+           AND r.id = (SELECT max(id) FROM gate_receipt WHERE attempt = a.id AND stage = 'head_green')
+           AND c.evidence_sha256 = summon_claim_digest(
+                 c.evidence_ref, c.sentence, c.scope_json, r.id, r.log_sha256
+               ),
+           0
+         ) AS valid
+  FROM claim c
+  JOIN gate_receipt r ON r.id = c.receipt
+  JOIN attempt a ON a.id = r.attempt
+  JOIN task t ON t.id = a.task"""
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS account(
@@ -46,7 +73,12 @@ CREATE TABLE IF NOT EXISTS task(
   due INTEGER,
   head TEXT,
   reason TEXT,
-  note TEXT NOT NULL DEFAULT '' CHECK(length(note) <= 2000)
+  note TEXT NOT NULL DEFAULT '' CHECK(length(note) <= 2000),
+  date_moves INTEGER NOT NULL DEFAULT 0,
+  worktree TEXT,
+  session_json TEXT,
+  dirty_files INTEGER NOT NULL DEFAULT 0,
+  ruling_rev INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS task_after(
@@ -78,7 +110,15 @@ CREATE TABLE IF NOT EXISTS attempt(
   started INTEGER NOT NULL,
   ended INTEGER,
   error TEXT,
-  result_json TEXT
+  result_json TEXT,
+  phase TEXT NOT NULL DEFAULT 'starting',
+  tool TEXT,
+  last_event_at INTEGER,
+  steer_mode TEXT NOT NULL DEFAULT 'none',
+  effort_asked TEXT,
+  effort_served TEXT,
+  ruling_rev INTEGER NOT NULL DEFAULT 0,
+  after_stop TEXT
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_attempt_live ON attempt(task) WHERE ended IS NULL;
@@ -118,7 +158,8 @@ CREATE TABLE IF NOT EXISTS gate_receipt(
   argv_json TEXT NOT NULL,
   exit_code INTEGER NOT NULL,
   log_sha256 TEXT NOT NULL,
-  at INTEGER NOT NULL
+  at INTEGER NOT NULL,
+  ruling_rev INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_gate_attempt ON gate_receipt(attempt, stage, id);
@@ -153,6 +194,22 @@ CREATE TABLE IF NOT EXISTS event(
   data_json TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS control(
+  id INTEGER PRIMARY KEY,
+  task INTEGER NOT NULL REFERENCES task(id),
+  attempt INTEGER REFERENCES attempt(id),
+  kind TEXT NOT NULL CHECK(kind IN ('steer','interrupt','cancel')),
+  sender TEXT NOT NULL DEFAULT 'operator',
+  body TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK(status IN ('pending','joined','next_turn','applied','refused','expired')),
+  reason TEXT,
+  created INTEGER NOT NULL,
+  handled INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_control_pending ON control(task, id) WHERE status = 'pending';
+
 CREATE INDEX IF NOT EXISTS idx_event_task ON event(task, seq);
 
 CREATE TRIGGER IF NOT EXISTS trg_event_no_update BEFORE UPDATE ON event
@@ -164,11 +221,13 @@ CREATE TRIGGER IF NOT EXISTS trg_event_no_delete BEFORE DELETE ON event
 CREATE VIEW IF NOT EXISTS claim_status AS
   SELECT c.id, c.receipt, c.sentence, c.scope_json, c.evidence_ref, c.evidence_sha256,
          r.sha AS receipt_sha, r.exit_code, r.log_sha256, r.stage AS receipt_stage,
-         t.id AS task_id, t.head AS task_head,
+         r.ruling_rev AS receipt_ruling_rev,
+         t.id AS task_id, t.head AS task_head, t.ruling_rev AS task_ruling_rev,
          COALESCE(
            r.stage = 'head_green'
            AND r.exit_code = 0
            AND r.sha = t.head
+           AND r.ruling_rev = t.ruling_rev
            AND a.ended IS NOT NULL
            AND a.error IS NULL
            AND a.head = t.head
@@ -339,46 +398,81 @@ class Store:
         cur.execute("PRAGMA recursive_triggers=ON")
         cur.execute("PRAGMA synchronous=FULL")
         cur.execute("PRAGMA busy_timeout=5000")
-        cur.executescript(SCHEMA_SQL)
-        self._migrate(cur)
+        self._ensure_schema_and_migrate()
 
-    def _migrate(self, cur: sqlite3.Cursor) -> None:
-        """Idempotently migrate existing v4 alpha SQLite tables & refresh views."""
-        alters = [
-            ("account", "auth_expires_ms", "ALTER TABLE account ADD COLUMN auth_expires_ms INTEGER"),
-            ("attempt", "supervisor", "ALTER TABLE attempt ADD COLUMN supervisor TEXT"),
-            ("lease", "indeterminate", "ALTER TABLE lease ADD COLUMN indeterminate INTEGER NOT NULL DEFAULT 0"),
-        ]
-        for table, col, ddl in alters:
-            cols = {r[1] for r in cur.execute(f"PRAGMA table_info({table})").fetchall()}
-            if col not in cols:
-                cur.execute(ddl)
-        cur.execute("DROP VIEW IF EXISTS claim_status")
-        cur.executescript(
-            """CREATE VIEW claim_status AS
-               SELECT c.id, c.receipt, c.sentence, c.scope_json, c.evidence_ref, c.evidence_sha256,
-                      r.sha AS receipt_sha, r.exit_code, r.log_sha256, r.stage AS receipt_stage,
-                      t.id AS task_id, t.head AS task_head,
-                      COALESCE(
-                        r.stage = 'head_green'
-                        AND r.exit_code = 0
-                        AND r.sha = t.head
-                        AND a.ended IS NOT NULL
-                        AND a.error IS NULL
-                        AND a.head = t.head
-                        AND t.state IN ('ready', 'done')
-                        AND a.id = (SELECT max(id) FROM attempt WHERE task = t.id)
-                        AND r.id = (SELECT max(id) FROM gate_receipt WHERE attempt = a.id AND stage = 'head_green')
-                        AND c.evidence_sha256 = summon_claim_digest(
-                              c.evidence_ref, c.sentence, c.scope_json, r.id, r.log_sha256
-                            ),
-                        0
-                      ) AS valid
-               FROM claim c
-               JOIN gate_receipt r ON r.id = c.receipt
-               JOIN attempt a ON a.id = r.attempt
-               JOIN task t ON t.id = a.task;"""
-        )
+    def _ensure_schema_and_migrate(self) -> None:
+        """Serialized, versioned schema init/migration (zero DROP VIEW gap on normal opens)."""
+        with self.tx() as conn:
+            uv = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            has_task = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task'"
+            ).fetchone() is not None
+            if has_task and uv >= SCHEMA_REV:
+                return
+            if not has_task:
+                # Split SCHEMA_SQL into individual statements (never executescript inside tx!)
+                buf: list[str] = []
+                for ln in SCHEMA_SQL.splitlines():
+                    buf.append(ln)
+                    joined = "\n".join(buf)
+                    if ";" in ln and sqlite3.complete_statement(joined):
+                        conn.execute(joined)
+                        buf = []
+                conn.execute(f"PRAGMA user_version = {SCHEMA_REV}")
+                return
+            alters = [
+                ("account", "slots", "ALTER TABLE account ADD COLUMN slots INTEGER NOT NULL DEFAULT 2"),
+                ("account", "auth", "ALTER TABLE account ADD COLUMN auth TEXT NOT NULL DEFAULT 'unknown'"),
+                ("account", "auth_expires_ms", "ALTER TABLE account ADD COLUMN auth_expires_ms INTEGER"),
+                ("account", "quota_json", "ALTER TABLE account ADD COLUMN quota_json TEXT NOT NULL DEFAULT '[]'"),
+                ("account", "policy_json", "ALTER TABLE account ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{}'"),
+                ("attempt", "asked", "ALTER TABLE attempt ADD COLUMN asked TEXT"),
+                ("attempt", "served", "ALTER TABLE attempt ADD COLUMN served TEXT"),
+                ("attempt", "vendor", "ALTER TABLE attempt ADD COLUMN vendor TEXT"),
+                ("attempt", "proof", "ALTER TABLE attempt ADD COLUMN proof TEXT NOT NULL DEFAULT 'absent'"),
+                ("attempt", "base", "ALTER TABLE attempt ADD COLUMN base TEXT"),
+                ("attempt", "head", "ALTER TABLE attempt ADD COLUMN head TEXT"),
+                ("attempt", "resume_ref", "ALTER TABLE attempt ADD COLUMN resume_ref TEXT"),
+                ("attempt", "pid", "ALTER TABLE attempt ADD COLUMN pid INTEGER"),
+                ("attempt", "birth", "ALTER TABLE attempt ADD COLUMN birth TEXT"),
+                ("attempt", "supervisor", "ALTER TABLE attempt ADD COLUMN supervisor TEXT"),
+                ("attempt", "error", "ALTER TABLE attempt ADD COLUMN error TEXT"),
+                ("attempt", "result_json", "ALTER TABLE attempt ADD COLUMN result_json TEXT"),
+                ("attempt", "phase", "ALTER TABLE attempt ADD COLUMN phase TEXT NOT NULL DEFAULT 'starting'"),
+                ("attempt", "tool", "ALTER TABLE attempt ADD COLUMN tool TEXT"),
+                ("attempt", "last_event_at", "ALTER TABLE attempt ADD COLUMN last_event_at INTEGER"),
+                ("attempt", "steer_mode", "ALTER TABLE attempt ADD COLUMN steer_mode TEXT NOT NULL DEFAULT 'none'"),
+                ("attempt", "effort_asked", "ALTER TABLE attempt ADD COLUMN effort_asked TEXT"),
+                ("attempt", "effort_served", "ALTER TABLE attempt ADD COLUMN effort_served TEXT"),
+                ("attempt", "ruling_rev", "ALTER TABLE attempt ADD COLUMN ruling_rev INTEGER NOT NULL DEFAULT 0"),
+                ("attempt", "after_stop", "ALTER TABLE attempt ADD COLUMN after_stop TEXT"),
+                ("task", "priority", "ALTER TABLE task ADD COLUMN priority INTEGER NOT NULL DEFAULT 0"),
+                ("task", "due", "ALTER TABLE task ADD COLUMN due INTEGER"),
+                ("task", "head", "ALTER TABLE task ADD COLUMN head TEXT"),
+                ("task", "reason", "ALTER TABLE task ADD COLUMN reason TEXT"),
+                ("task", "note", "ALTER TABLE task ADD COLUMN note TEXT NOT NULL DEFAULT ''"),
+                ("task", "date_moves", "ALTER TABLE task ADD COLUMN date_moves INTEGER NOT NULL DEFAULT 0"),
+                ("task", "worktree", "ALTER TABLE task ADD COLUMN worktree TEXT"),
+                ("task", "session_json", "ALTER TABLE task ADD COLUMN session_json TEXT"),
+                ("task", "dirty_files", "ALTER TABLE task ADD COLUMN dirty_files INTEGER NOT NULL DEFAULT 0"),
+                ("task", "ruling_rev", "ALTER TABLE task ADD COLUMN ruling_rev INTEGER NOT NULL DEFAULT 0"),
+                ("lease", "indeterminate", "ALTER TABLE lease ADD COLUMN indeterminate INTEGER NOT NULL DEFAULT 0"),
+                ("gate_receipt", "ruling_rev", "ALTER TABLE gate_receipt ADD COLUMN ruling_rev INTEGER NOT NULL DEFAULT 0"),
+            ]
+            for table, col, ddl in alters:
+                cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                if cols and col not in cols:
+                    conn.execute(ddl)
+            conn.execute("DROP VIEW IF EXISTS claim_status")
+            conn.execute("DROP VIEW IF EXISTS checkpoint")
+            buf = []
+            for ln in SCHEMA_SQL.splitlines():
+                buf.append(ln)
+                joined = "\n".join(buf)
+                if ";" in ln and sqlite3.complete_statement(joined):
+                    conn.execute(joined)
+                    buf = []
+            conn.execute(f"PRAGMA user_version = {SCHEMA_REV}")
 
     def close(self) -> None:
         self._conn.close()
@@ -415,6 +509,171 @@ class Store:
             (now_ms(), task_id, kind, canonical_json(data)),
         )
         return int(cur.lastrowid)
+
+    def latest_event_seq(self) -> int:
+        row = self.query_one("SELECT MAX(seq) AS m FROM event")
+        return int(row["m"] or 0) if row else 0
+
+    def list_events(self, task_id: int | None = None, *, since_seq: int = 0, limit: int = 50) -> list[dict[str, Any]]:
+        if task_id is None:
+            rows = self.query(
+                "SELECT seq, at, task, kind, data_json FROM event WHERE seq > ? ORDER BY seq DESC LIMIT ?",
+                (int(since_seq), max(1, int(limit))),
+            )
+        else:
+            rows = self.query(
+                "SELECT seq, at, task, kind, data_json FROM event WHERE task = ? AND seq > ? ORDER BY seq DESC LIMIT ?",
+                (int(task_id), int(since_seq), max(1, int(limit))),
+            )
+        return [
+            {"seq": int(r["seq"]), "at": int(r["at"]), "task": r["task"],
+             "kind": r["kind"], "data": json.loads(r["data_json"])}
+            for r in reversed(rows)
+        ]
+
+    def queue_control(
+        self, task_id: int, kind: str, body: str = "", *,
+        sender: str = "operator", attempt_id: int | None = None,
+        require_live_attempt: bool = False,
+    ) -> int | None:
+        if kind not in ("steer", "interrupt", "cancel"):
+            raise ValueError(f"invalid control kind: {kind!r}")
+        with self.tx() as conn:
+            if require_live_attempt:
+                if attempt_id is None:
+                    return None
+                arow = conn.execute("SELECT ended FROM attempt WHERE id = ? AND task = ?", (int(attempt_id), int(task_id))).fetchone()
+                if not arow or arow["ended"] is not None:
+                    return None
+            cur = conn.execute(
+                "INSERT INTO control(task, attempt, kind, sender, body, status, created) VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+                (int(task_id), attempt_id, kind, sender.strip() or "operator", str(body), now_ms()),
+            )
+            cid = int(cur.lastrowid)
+            self.append_event("control.queued", {"control_id": cid, "kind": kind, "sender": sender}, task_id=int(task_id), conn=conn)
+            return cid
+
+    def expire_attempt_controls(
+        self, attempt_id: int, *, forward_steers_to_mail: bool = True,
+        conn: sqlite3.Connection | None = None,
+    ) -> int:
+        """Expire all pending controls tied to an ended attempt; forward steer bodies to mail."""
+        def _do(c: sqlite3.Connection) -> int:
+            ts = now_ms()
+            rows = c.execute(
+                "SELECT id, task, kind, sender, body FROM control WHERE attempt = ? AND status = 'pending'",
+                (int(attempt_id),),
+            ).fetchall()
+            for r in rows:
+                c.execute("UPDATE control SET status = 'expired', reason = 'attempt ended', handled = ? WHERE id = ?", (ts, r["id"]))
+                if forward_steers_to_mail and r["kind"] == "steer" and str(r["body"] or "").strip():
+                    msg_body = str(r["body"]).strip()[:MAX_MESSAGE_CHARS]
+                    c.execute(
+                        "INSERT INTO message(sender, recipient, body, sent) VALUES (?, ?, ?, ?)",
+                        (str(r["sender"] or "operator"), int(r["task"]), msg_body, ts),
+                    )
+            return len(rows)
+
+        if conn is not None:
+            return _do(conn)
+        with self.tx() as c:
+            return _do(c)
+
+    def set_attempt_after_stop(self, attempt_id: int, disposition: dict[str, Any]) -> bool:
+        with self.tx() as conn:
+            cur = conn.execute(
+                "UPDATE attempt SET after_stop = ? WHERE id = ? AND ended IS NULL",
+                (canonical_json(disposition), int(attempt_id)),
+            )
+            return cur.rowcount == 1
+
+    def poll_pending_controls(self, task_id: int, attempt_id: int | None = None) -> list[dict[str, Any]]:
+        if attempt_id is None:
+            rows = self.query(
+                "SELECT * FROM control WHERE task = ? AND status = 'pending' ORDER BY id",
+                (int(task_id),),
+            )
+        else:
+            rows = self.query(
+                "SELECT * FROM control WHERE task = ? AND (attempt IS NULL OR attempt = ?) AND status = 'pending' ORDER BY id",
+                (int(task_id), int(attempt_id)),
+            )
+        return [dict(r) for r in rows]
+
+    def get_control(self, control_id: int) -> dict[str, Any] | None:
+        row = self.query_one("SELECT * FROM control WHERE id = ?", (int(control_id),))
+        return dict(row) if row else None
+
+    def mark_control(self, control_id: int, status: str, reason: str | None = None) -> None:
+        if status not in ("pending", "joined", "next_turn", "applied", "refused", "expired"):
+            raise ValueError(f"invalid control status: {status!r}")
+        with self.tx() as conn:
+            conn.execute(
+                "UPDATE control SET status = ?, reason = ?, handled = ? WHERE id = ?",
+                (status, reason, now_ms(), int(control_id)),
+            )
+
+    def update_attempt_live(
+        self, attempt_id: int, *, phase: str | None = None, tool: Any = ...,
+        last_event_at: int | None = None, resume_ref: str | None = None,
+        served: str | None = None, vendor: str | None = None, proof: str | None = None,
+        effort_served: str | None = None,
+    ) -> None:
+        sets: list[str] = []
+        vals: list[Any] = []
+        for col, val in (
+            ("phase", phase), ("last_event_at", last_event_at), ("resume_ref", resume_ref),
+            ("served", served), ("vendor", vendor), ("proof", proof), ("effort_served", effort_served),
+        ):
+            if val is not None:
+                sets.append(f"{col} = ?")
+                vals.append(val)
+        if tool is not ...:
+            sets.append("tool = ?")
+            vals.append(tool)
+        if not sets:
+            return
+        vals.append(int(attempt_id))
+        with self.tx() as conn:
+            conn.execute(f"UPDATE attempt SET {', '.join(sets)} WHERE id = ?", tuple(vals))
+
+    def record_task_session(
+        self, task_id: int, session_record: dict[str, Any], *,
+        worktree: str | None = None, dirty_files: int | None = None,
+    ) -> None:
+        sets = ["session_json = ?"]
+        vals: list[Any] = [canonical_json(session_record)]
+        if worktree is not None:
+            sets.append("worktree = ?")
+            vals.append(str(worktree))
+        if dirty_files is not None:
+            sets.append("dirty_files = ?")
+            vals.append(int(dirty_files))
+        vals.append(int(task_id))
+        with self.tx() as conn:
+            conn.execute(f"UPDATE task SET {', '.join(sets)} WHERE id = ?", tuple(vals))
+
+    def update_task_due(self, task_id: int, due_ms: int, *, actor: str = "operator") -> int:
+        with self.tx() as conn:
+            row = conn.execute("SELECT due, date_moves FROM task WHERE id = ?", (int(task_id),)).fetchone()
+            if not row:
+                raise KeyError(f"task {task_id} not found")
+            moves = int(row["date_moves"] or 0)
+            if row["due"] is not None and int(row["due"]) != int(due_ms):
+                moves += 1
+            conn.execute("UPDATE task SET due = ?, date_moves = ? WHERE id = ?", (int(due_ms), moves, int(task_id)))
+            self.append_event("task.due_moved", {"due": int(due_ms), "date_moves": moves, "actor": actor}, task_id=int(task_id), conn=conn)
+            return moves
+
+    def increment_ruling_rev(self, task_id: int, ruling: str, *, sender: str = "operator") -> int:
+        with self.tx() as conn:
+            row = conn.execute("SELECT ruling_rev FROM task WHERE id = ?", (int(task_id),)).fetchone()
+            if not row:
+                raise KeyError(f"task {task_id} not found")
+            rev = int(row["ruling_rev"] or 0) + 1
+            conn.execute("UPDATE task SET ruling_rev = ? WHERE id = ?", (rev, int(task_id)))
+            self.append_event("task.ruling", {"ruling_rev": rev, "sender": sender, "ruling": ruling[:300]}, task_id=int(task_id), conn=conn)
+            return rev
 
     def next_fence(self, kind: str, data: dict[str, Any], *, task_id: int | None = None,
                    conn: sqlite3.Connection | None = None) -> int:
@@ -582,6 +841,24 @@ class Store:
             pwarns = pdata.get("warnings") or []
             if pwarns:
                 sections.append(f"Model warnings: {'; '.join(str(w) for w in pwarns)}")
+        sess_meta: list[str] = []
+        if row["worktree"]:
+            sess_meta.append(f"worktree={row['worktree']}")
+        if row["dirty_files"]:
+            sess_meta.append(f"dirty_files={row['dirty_files']}")
+        if row["ruling_rev"]:
+            sess_meta.append(f"ruling_rev={row['ruling_rev']}")
+        if row["session_json"]:
+            try:
+                sj = json.loads(row["session_json"])
+                if sj.get("session_id"):
+                    sess_meta.append(f"session={sj['session_id']}")
+                if sj.get("cli"):
+                    sess_meta.append(f"cli={sj['cli']}")
+            except ValueError:
+                pass
+        if sess_meta:
+            sections.append(f"Session/tree: {', '.join(sess_meta)}")
         if row["note"]:
             sections.append(f"Note: {row['note']}")
         text = "\n".join(sections)
