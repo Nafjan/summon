@@ -2,8 +2,9 @@
 
 python3 tools/bench_scale.py --workers 5 --seconds 60
 python3 tools/bench_scale.py --workers 20 --mode batch --journal DELETE
-Use --emit-only for a separate stream-json pipe fixture. The in-process workload
-measures store contention, not the runner's pipe reader or a production daemon.
+Set TMPDIR on the data filesystem to measure disk contention. The in-process
+workload adds event rows, explicit retries and lease renewals to the attempt
+updates. Use --emit-only for a separate stream-json pipe fixture.
 """
 from __future__ import annotations
 
@@ -25,7 +26,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from summon_core.capacity import admit_and_reserve
 from summon_core.lease import pick_next_queued, release_leases, renew_lease
@@ -131,7 +132,11 @@ def reserve(store, count):
 
 def benchmark(path, args, stack):
     os.environ["SUMMON_JOURNAL_MODE"] = args.journal
+    os.environ["SUMMON_MAX_WIP"] = str(args.workers)
     meta = environment(path)
+    if meta["filesystem"] in {"tmpfs", "ramfs"}:
+        print("Memory filesystem detected. Set TMPDIR on the data disk to measure storage latency.",
+              file=sys.stderr)
     baseline = resources()
     peak = dict(baseline)
     db = stack.enter_context(Store(path))
@@ -341,9 +346,15 @@ def benchmark(path, args, stack):
             conn.execute("UPDATE attempt SET ended=?,phase=? WHERE id=?", (now_ms(), state, attempt))
             conn.execute("UPDATE task SET state=? WHERE id=?", (state, task))
             db.append_event("attempt.end", {"attempt": attempt, "state": state}, task_id=task, conn=conn)
+    finished = db.query_one(
+        """SELECT count(*) FROM attempt a JOIN task t ON a.task=t.id
+           WHERE a.ended IS NOT NULL AND a.phase=t.state AND t.state IN ('done','failed')"""
+    )[0]
+    remaining = db.query_one("SELECT count(*) FROM lease")[0]
     busy = sum(t >= start + args.warmup for t in retries)
     complete = (not any((missing, duplicates, extra_attempts, lost, lock_errors)) and results == faults
-                and len(worker_ids) == args.workers and sent == len(controls) == args.seconds
+                and not remaining and finished == len(worker_ids) == args.workers
+                and sent == len(submitted) == len(controls) == args.seconds
                 and len(visibility) == args.workers * args.seconds)
     return {"integrity_ok": complete,
             "environment": meta, "settings": vars(args), "synchronous": "FULL", "peak_workers": len(worker_ids),
@@ -354,6 +365,8 @@ def benchmark(path, args, stack):
             "unhandled_lock_errors": len(lock_errors), "lock_errors_by_operation": dict(Counter(lock_errors)),
             "heartbeat_ms": percentiles(visibility), "heartbeats": len(visibility),
             "schedule_lag_ms": percentiles(drift), "control_ms": percentiles(latencies), "controls": len(controls),
+            "control_requests": sent, "controls_queued": len(submitted),
+            "terminal_attempts": finished, "remaining_leases": remaining,
             "incremental_peak": {k: round(peak[k] - baseline[k], 2) for k in peak},
             "wal_peak_bytes": wal_peak, "injected_failures": sum(results),
             "scheduled": sum(expected.values()), "missed_schedule": omitted, "lost_events": missing - omitted,
