@@ -2071,4 +2071,95 @@ def test_wave_a13_import_validates_dependencies_and_rolls_back_atomically(
         assert r1["after"] == [b1_id] and r1["spec"]["not_vendor_of"] == b1_id
 
 
+def test_late_session_survives_failed_end_insert(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import summon_core.proc as proc_mod
+    import summon_core.runner as runner_mod
+    from summon_adapters.base import AuthStatus, ParsedTurn, TurnCommand, TurnRequest
+    from summon_core.contract import dispatch_verb
+
+    monkeypatch.setattr("summon_core.runner.probe_cli_version_cached", lambda _c: None)
+    monkeypatch.setattr("summon_core.contract.probe_cli_default_model", lambda _c, _h: {"model": None})
+
+    class _LateSessionOnlyInParseStub:
+        name = "claude"
+        supports_read_only = True
+        isolation_level = "verified"
+        home_env_var = "CLAUDE_CONFIG_DIR"
+        steer_mode = "none"
+        def build_command(self, req: TurnRequest) -> TurnCommand:
+            return TurnCommand(argv=[sys.executable, "-c", "print('OK')"])
+        def parse_output(self, stdout: str, stderr: str, exit_code: int) -> ParsedTurn:
+            return ParsedTurn(
+                ok=True, text="OK", summary="OK",
+                served_model="m1", served_vendor="anthropic", proof="reported",
+                session_id="s-late-fail-1",
+            )
+        def probe_auth(self, account_home=None): return AuthStatus("authenticated", "ok")
+        def probe_quota(self, account_home=None): return []
+
+    repo = tmp_path / "r_a14"
+    repo.mkdir()
+    sr = repo / ".summon"
+    with open_store(sr) as st:
+        st.upsert_account("a1", "claude", "default:claude", slots=1, auth="authenticated")
+
+    real_spawn = proc_mod.spawn_contained
+    def _spawn_uncont(*a, **k):
+        cp = real_spawn(*a, **k)
+        cp.contained = False
+        cp.scope_unit = None
+        return cp
+    def _stop_uncont(cp, grace_s=1.0):
+        try:
+            cp.proc.wait(timeout=3.0)
+        except Exception:
+            cp.proc.kill()
+            cp.proc.wait(timeout=3.0)
+        return False
+
+    real_fin = runner_mod._finalize_attempt
+    fin_calls = {"n": 0}
+    def _fail_first_end_insert(*a, **k):
+        fin_calls["n"] += 1
+        if fin_calls["n"] == 1:
+            raise RuntimeError("injected attempt.end insert failure")
+        return real_fin(*a, **k)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("summon_core.runner.get_adapter", lambda _n: _LateSessionOnlyInParseStub())
+        mp.setattr("summon_core.runner.spawn_contained", _spawn_uncont)
+        mp.setattr("summon_core.runner.stop_tree", _stop_uncont)
+        mp.setattr("summon_core.runner._finalize_attempt", _fail_first_end_insert)
+        res = dispatch_verb(
+            "run",
+            {"prompt": "p", "cwd": str(repo), "cli": "claude", "account": "a1"},
+            state_root=sr,
+        )
+
+    assert fin_calls["n"] == 2
+    assert res["ok"] is False and res["state"] == "unknown"
+    assert res["cleanup_verified"] is False and res["contained"] is False and res["uncontained_fallback"] is False
+    assert res["resume_ref"] == "s-late-fail-1"
+
+    tid = int(res["task"])
+    with open_store(sr) as st:
+        evs = st.query("SELECT data_json FROM event WHERE task = ? AND kind = 'attempt.end' ORDER BY seq ASC", (tid,))
+        assert len(evs) == 1
+        d = json.loads(evs[0]["data_json"])
+        assert d["spawned"] is True and d["cleanup_verified"] is False
+        assert d["contained"] is False and d["uncontained_fallback"] is False
+        assert d["session_id"] == "s-late-fail-1" and d["phase"] == "cleanup_unverified"
+        att = st.query_one("SELECT id, resume_ref, phase FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1", (tid,))
+        assert att is not None and att["resume_ref"] == "s-late-fail-1" and att["phase"] == "cleanup_unverified"
+        leases = st.query("SELECT resource, holder, indeterminate FROM lease")
+        assert len(leases) == 1
+        assert leases[0]["resource"] == "session:claude:s-late-fail-1"
+        assert int(leases[0]["holder"]) == int(att["id"]) and int(leases[0]["indeterminate"]) == 1
+
+    rq = dispatch_verb("task", {"action": "requeue", "title": str(tid), "cwd": str(repo)}, state_root=sr)
+    assert rq["ok"] is False and rq["state"] == "unknown"
+
+
 

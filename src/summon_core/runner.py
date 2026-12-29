@@ -903,8 +903,11 @@ def run_attempt(
     stderr_txt = err_chunks.getvalue().decode("utf-8", errors="replace")
     try:
         parsed = adapter.parse_output(stdout_txt, stderr_txt, exit_code)
+        if parsed.session_id and not live_session_id:
+            live_session_id = parsed.session_id
         if cp_spawned and not tree_stopped:
             cv2, fb2 = _cleanup_policy(extra_session=bool(parsed.session_id))
+            cleanup_verified, uncontained_fallback = cv2, fb2
             if (cv2 is False) and not fb2:
                 if parsed.session_id:
                     acquire_lease(store, f"session:{adapter.name}:{parsed.session_id}", int(attempt_id))
@@ -931,7 +934,6 @@ def run_attempt(
                     "steer_mode": steer_mode, "spawned": True, "cleanup_verified": False,
                     "contained": tree_contained, "uncontained_fallback": False,
                 }
-            cleanup_verified, uncontained_fallback = cv2, fb2
         if canon_sid and parsed.session_id and parsed.session_id != canon_sid:
             _finalize_attempt(
                 store, task_id, int(attempt_id), account["alias"],
