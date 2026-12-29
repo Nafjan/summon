@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 from functools import lru_cache
@@ -93,8 +94,15 @@ class OpenCodeAdapter:
             "OPENCODE_DISABLE_CLAUDE_CODE": "1",
         }
         if standalone:
-            # v2 ignores OPENCODE_PERMISSION. Override inherited inline settings.
-            env["OPENCODE_CONFIG_CONTENT"] = json.dumps({"permission": json.loads(env["OPENCODE_PERMISSION"])})
+            # Agent-specific rules override global permissions. Select a fresh
+            # primary agent so user-defined agents cannot reopen denied tools.
+            name = "summon-" + secrets.token_hex(8)
+            policy = json.loads(env["OPENCODE_PERMISSION"])
+            env["OPENCODE_CONFIG_CONTENT"] = json.dumps({
+                "permission": policy,
+                "agent": {name: {"mode": "primary", "permission": policy}},
+            })
+            argv.extend(["--agent", name])
         if req.account_home:
             base = Path(req.account_home)
             env["XDG_CONFIG_HOME"] = str(base / "config")

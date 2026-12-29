@@ -65,8 +65,13 @@ class KimiAdapter:
         if ev.get("is_error") or ev.get("type") == "error" or str(ev.get("status", "")).lower() in ("error", "failed", "interrupted"):
             return StreamEvent("error", session_id=sid, model=model, is_error=True, error_kind="provider_error",
                                text=str(ev.get("message") or ev.get("error") or ""))
-        if ev.get("role") == "assistant" and isinstance(ev.get("content"), str):
-            return StreamEvent("text", session_id=sid, model=model, text=ev["content"], subtype="assistant")
+        if ev.get("role") == "assistant":
+            content = ev.get("content")
+            if isinstance(content, list):
+                content = "".join(part["text"] for part in content if isinstance(part, dict)
+                                  and part.get("type") == "text" and isinstance(part.get("text"), str))
+            if isinstance(content, str) and content:
+                return StreamEvent("text", session_id=sid, model=model, text=content, subtype="assistant")
         if ev.get("type") == "session.resume_hint" and sid:
             return StreamEvent("result", session_id=sid, model=model)
         if isinstance(ev.get("result"), str):

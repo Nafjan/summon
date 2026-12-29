@@ -212,16 +212,21 @@ def test_agy_stream_shows_open_and_closed_tool(state: str, kind: str) -> None:
     assert event.tool_name == "example-tool"
 
 
-def test_agy_nested_init_reports_model() -> None:
+@pytest.mark.parametrize("served_model", [None, "example-served-model"])
+def test_agy_nested_init_does_not_report_served_model(served_model: str | None) -> None:
     line = json.dumps({"event": "init", "init": {"model": "example-model"}})
     adapter = get_adapter("agy")
     event = adapter.parse_event(line)
     assert event is not None and event.kind == "init"
-    assert event.model == "example-model"
-    turn = adapter.parse_output(line, "", 0)
-    assert not turn.ok
-    assert turn.served_model == "example-model"
-    assert turn.proof == "reported"
+    assert event.model is None
+    result = {"status": "SUCCESS", "response": "done"}
+    if served_model is not None:
+        result["served_model"] = served_model
+    terminal = json.dumps({"event": "result", "result": result})
+    turn = adapter.parse_output(f"{line}\n{terminal}", "", 0)
+    assert turn.ok
+    assert turn.served_model == served_model
+    assert turn.proof == ("reported" if served_model else "absent")
 
 
 def test_codex_reports_effort_from_terminal_event() -> None:
@@ -295,6 +300,27 @@ def test_kimi_separates_assistant_messages_with_newline() -> None:
     assert turn.text == "First.\nSecond."
 
 
+def test_kimi_assistant_content_blocks_keep_only_text() -> None:
+    messages = [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "first"},
+                {"type": "thinking", "text": "hidden"},
+                {"type": "text", "text": "second"},
+            ],
+        },
+        {"role": "meta", "type": "session.resume_hint", "session_id": "example-session"},
+    ]
+    adapter = get_adapter("kimi")
+    event = adapter.parse_event(json.dumps(messages[0]))
+    assert event is not None and event.kind == "text"
+    assert event.text == "firstsecond"
+    turn = adapter.parse_output("\n".join(map(json.dumps, messages)), "", 0)
+    assert turn.ok
+    assert turn.text == "firstsecond"
+
+
 @pytest.mark.parametrize("cli", ["opencode", "kimi"])
 @pytest.mark.parametrize("metadata", ["author", 1_700_000_000_401, 1_700_000_000_429])
 def test_provider_error_ignores_unrelated_stream_metadata(cli: str, metadata: str | int) -> None:
@@ -356,18 +382,32 @@ PERMISSION_TIERS = [
     ("write", "allow", "deny"),
     ("full", "allow", "allow"),
 ]
+OPENCODE_POLICIES = {
+    "read-only": {"*": "deny", "read": "allow", "glob": "allow", "grep": "allow", "list": "allow"},
+    "write": {
+        "*": "deny", "read": "allow", "glob": "allow", "grep": "allow", "list": "allow",
+        "edit": "allow", "write": "allow", "bash": "allow",
+    },
+    "full": {"*": "allow"},
+}
 
 
-@pytest.mark.parametrize(("tier", "bash", "webfetch"), PERMISSION_TIERS)
+@pytest.mark.parametrize("tier", OPENCODE_POLICIES)
 def test_opencode_sends_permissions_to_standalone(
-    tier: str, bash: str, webfetch: str, monkeypatch: pytest.MonkeyPatch
+    tier: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("summon_adapters.opencode._standalone", lambda _: True)
-    command = get_adapter("opencode").build_command(TurnRequest(prompt="test", cwd=".", permission=tier))
-    policy = json.loads(command.env["OPENCODE_CONFIG_CONTENT"])["permission"]
-    assert policy.get("bash", policy["*"]) == bash
-    assert policy.get("webfetch", policy["*"]) == webfetch
-    assert policy.get("read", policy["*"]) == "allow"
+    adapter = get_adapter("opencode")
+    request = TurnRequest(prompt="test", cwd=".", permission=tier)
+    names = []
+    for _ in range(2):
+        command = adapter.build_command(request)
+        selected = command.argv[command.argv.index("--agent") + 1]
+        config = json.loads(command.env["OPENCODE_CONFIG_CONTENT"])
+        assert config["permission"] == OPENCODE_POLICIES[tier]
+        assert config["agent"][selected]["permission"] == OPENCODE_POLICIES[tier]
+        names.append(selected)
+    assert len(set(names)) == 2
 
 
 @pytest.mark.skipif(
@@ -390,6 +430,15 @@ def test_live_opencode_standalone_effective_permissions(
         "XDG_CACHE_HOME": str(tmp_path / "cache"),
         "OPENCODE_DISABLE_AUTOUPDATE": "1",
     }
+    user_config = Path(env["XDG_CONFIG_HOME"]) / "opencode" / "opencode.json"
+    user_config.parent.mkdir(parents=True)
+    user_config.write_text(json.dumps({
+        "default_agent": "personal",
+        "agent": {
+            "build": {"permission": {"*": "allow"}},
+            "personal": {"mode": "primary", "permission": {"bash": "allow", "edit": "allow"}},
+        },
+    }), encoding="utf-8")
     options = {"env": env, "cwd": tmp_path, "capture_output": True, "timeout": 10}
     help_result = subprocess.run([exe, "run", "--help"], **options)
     if help_result.returncode != 0 or b"--standalone" not in help_result.stdout + help_result.stderr:
@@ -398,16 +447,18 @@ def test_live_opencode_standalone_effective_permissions(
     command = get_adapter("opencode").build_command(
         TurnRequest(prompt="test", cwd=str(tmp_path), permission=tier)
     )
+    selected = command.argv[command.argv.index("--agent") + 1]
+    assert selected not in ("build", "personal")
     env.update({key: value for key, value in command.env.items() if value is not None})
     result = subprocess.run([exe, "debug", "agents", "--standalone"], **options)
     if result.returncode != 0:
         pytest.fail("OpenCode could not read effective permissions")
     try:
         agents = json.loads(result.stdout)
-        rules = next(agent["permissions"] for agent in agents if agent["id"] == "build")
+        rules = next(agent["permissions"] for agent in agents if agent["id"] == selected)
     except (TypeError, ValueError, KeyError, StopIteration):
         pytest.fail("OpenCode returned an unknown permissions format", pytrace=False)
-    for action, expected in (("shell", bash), ("webfetch", webfetch)):
+    for action, expected in (("shell", bash), ("edit", bash), ("webfetch", webfetch)):
         effects = [
             rule["effect"] for rule in rules
             if rule["resource"] == "*" and rule["action"] in ("*", action)

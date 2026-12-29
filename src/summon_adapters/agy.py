@@ -112,6 +112,7 @@ class AgyAdapter:
             return StreamEvent("text", session_id=sid, text=step.get("text_delta"))
         if ev.get("event") == "init" and isinstance(ev.get("init"), dict):
             ev = {**ev, **ev["init"]}
+            ev.pop("model", None)  # init.model echoes the request, not service evidence.
         nested = ev.get("event") == "result" and isinstance(ev.get("result"), dict)
         if nested:
             ev = {**ev, **ev["result"]}
@@ -131,7 +132,7 @@ class AgyAdapter:
                                usage=ev["usage"] if isinstance(ev.get("usage"), dict) else {})
         if isinstance(ev.get("text"), str):
             return StreamEvent("text", session_id=sid, model=model, effort=effort, text=ev["text"])
-        return StreamEvent("init" if sid or model else "other", session_id=sid, model=model, effort=effort)
+        return StreamEvent("init" if sid or model or ev.get("event") == "init" else "other", session_id=sid, model=model, effort=effort)
 
     def parse_output(self, stdout: str, stderr: str, exit_code: int) -> ParsedTurn:
         sid = model = effort = error = None
