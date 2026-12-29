@@ -917,39 +917,62 @@ def cockpit_lines(store: Store) -> list[str]:
     ]
 
 
+class _ArgTypeError(ValueError):
+    pass
+
+
+def _strict_bool(args: dict[str, Any], key: str) -> bool:
+    """Accept literal True/False (or omitted/None -> False); reject string 'false', ints, etc."""
+    val = args.get(key)
+    if val is None:
+        return False
+    if isinstance(val, bool):
+        return val
+    raise _ArgTypeError(f"invalid boolean for {key!r}: expected true or false, got {type(val).__name__}")
+
+
 def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = None) -> dict[str, Any]:
+    try:
+        return _dispatch_verb_inner(verb, args, state_root=state_root)
+    except _ArgTypeError as exc:
+        return compact(verb, ok=False, summary=str(exc), reason="invalid_argument_type")
+
+
+def _dispatch_verb_inner(verb: str, args: dict[str, Any], *, state_root: Path | None = None) -> dict[str, Any]:
     root = (state_root or default_state_root(Path(args.get("cwd") or Path.cwd()))).resolve()
     with open_store(root) as store:
         sync_accounts_from_registry(store)
         reconcile_running_attempts(store)
 
         if verb == "run":
-            if args.get("all"):
-                results = _run_wave_parallel(root, int(args.get("max") or 4), full=bool(args.get("full")))
+            want_all = _strict_bool(args, "all")
+            want_full = _strict_bool(args, "full")
+            if want_all:
+                results = _run_wave_parallel(root, int(args.get("max") or 4), full=want_full)
                 return compact("run", ok=bool(results) and all(r["ok"] for r in results),
                                summary=f"executed {len(results)} task(s)", extra={"results": results})
             spec: dict[str, Any] = {
                 "prompt": args.get("prompt", ""),
                 "cwd": str(Path(args.get("cwd") or Path.cwd()).resolve()),
-                "write": bool(args.get("write")),
+                "write": _strict_bool(args, "write"),
                 "check": args.get("check"),
                 "cli": args.get("cli"),
                 "account": args.get("account"),
                 "model": args.get("model"),
                 "effort": args.get("effort"),
                 "role": args.get("role") or "maker",
-                "exact_model": bool(args.get("exact_model")),
-                "red_first": bool(args.get("red_first")),
+                "exact_model": _strict_bool(args, "exact_model"),
+                "red_first": _strict_bool(args, "red_first"),
                 "not_vendor": args.get("not_vendor"),
                 "not_vendor_of": args.get("not_vendor_of"),
-                "resumable": bool(args.get("resumable")),
-                "live_steer": bool(args.get("live_steer")),
+                "resumable": _strict_bool(args, "resumable"),
+                "live_steer": _strict_bool(args, "live_steer"),
             }
             if "resume_ref" in args and args["resume_ref"] is not None:
                 spec["resume_ref"] = args["resume_ref"]
             due_ms = (now_ms() + int(float(args["due_min"]) * 60000)) if args.get("due_min") is not None else None
             tid = store.add_task(spec, after=args.get("after"), parent=args.get("parent"), due=due_ms)
-            return execute_task(store, tid, root, full=bool(args.get("full")))
+            return execute_task(store, tid, root, full=want_full)
 
         if verb == "task":
             action = args.get("action") or "list"
@@ -957,12 +980,12 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                 spec = {
                     "title": args.get("title"), "prompt": args.get("prompt", ""),
                     "cwd": str(Path(args.get("cwd") or Path.cwd()).resolve()),
-                    "write": bool(args.get("write")), "check": args.get("check"),
+                    "write": _strict_bool(args, "write"), "check": args.get("check"),
                     "cli": args.get("cli"), "account": args.get("account"),
                     "model": args.get("model"), "effort": args.get("effort"),
                     "role": args.get("role") or "maker", "not_vendor": args.get("not_vendor"),
                     "not_vendor_of": args.get("not_vendor_of"),
-                    "resumable": bool(args.get("resumable")), "live_steer": bool(args.get("live_steer")),
+                    "resumable": _strict_bool(args, "resumable"), "live_steer": _strict_bool(args, "live_steer"),
                 }
                 due_ms = (now_ms() + int(float(args["due_min"]) * 60000)) if args.get("due_min") is not None else None
                 tid = store.add_task(spec, after=args.get("after"), parent=args.get("parent"),
@@ -990,6 +1013,7 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                 store.set_task_state(tid, "queued", reason="requeued by operator")
                 return compact("task", ok=True, task=tid, state="queued", summary=f"requeued t-{tid}")
             if action == "reconcile":
+                want_requeue = _strict_bool(args, "requeue")
                 tid = int(args["title"])
                 trow = store.get_task(tid)
                 if not trow:
@@ -1058,7 +1082,7 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                                 summary=f"refused: uncontained Linux attempt#{a['id']} for t-{tid} cannot prove escaped descendants dead without a systemd scope (wait for reboot)",
                             )
                 att = atts[0] if atts else None
-                new_st = "queued" if args.get("requeue") else "held"
+                new_st = "queued" if want_requeue else "held"
                 with store.tx() as conn:
                     tr_cur = conn.execute("SELECT state FROM task WHERE id = ?", (tid,)).fetchone()
                     if not tr_cur or tr_cur["state"] != "unknown":
@@ -1088,7 +1112,7 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                     store.append_event(
                         "task.reconciled",
                         {
-                            "requeue": bool(args.get("requeue")),
+                            "requeue": want_requeue,
                             "attempt_id": int(att["id"]) if att else None,
                             "attempt_ids": [int(a["id"]) for a in atts],
                             "launch_state": att["launch_state"] if att else None,
@@ -1130,7 +1154,7 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                     return compact("task", ok=False, task=tid, summary=f"task {tid} not found")
                 note_txt = str(args.get("resume") or args.get("prompt") or "").strip()
                 want_resume = args.get("resume") is not None
-                want_fresh = bool(args.get("fresh"))
+                want_fresh = _strict_bool(args, "fresh")
                 if want_resume and not _recover_prev_session(store, trow).get("session_id"):
                     return compact("task", ok=False, task=tid, state=trow["state"], summary=f"refused: t-{tid} has no recorded session_id to resume")
                 mode = "resume" if want_resume else ("fresh" if want_fresh else "hold")
@@ -1230,10 +1254,11 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                     st_val = str(tr["state"])
                 return compact("task", ok=True, task=tid, state=st_val, summary=f"reassigned t-{tid} -> {spec.get('account') or spec.get('cli') or 'auto'}")
             if action == "hold":
+                want_qb = _strict_bool(args, "quota_brake")
                 target = str(args["title"])
                 reason = str(args.get("reason") or "operator hold")
                 # Numeric existing task ID holds THAT task (unless --quota-brake explicitly targets an account)
-                if not args.get("quota_brake") and target.isdigit():
+                if not want_qb and target.isdigit():
                     tid = int(target)
                     with store.tx() as conn:
                         tr = conn.execute("SELECT state FROM task WHERE id = ?", (tid,)).fetchone()
@@ -1245,7 +1270,7 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                             conn.execute("UPDATE task SET state = 'held', reason = ? WHERE id = ?", (f"MANUAL_REQUIRED: {reason}", tid))
                             store.append_event("task.state", {"state": "held", "reason": f"MANUAL_REQUIRED: {reason}"}, task_id=tid, conn=conn)
                             return compact("task", ok=True, task=tid, state="held", summary=f"held task t-{tid}: {reason}")
-                if args.get("quota_brake"):
+                if want_qb:
                     until_min = 60.0 if args.get("until_min") is None else float(args["until_min"])
                     until_ms = now_ms() + int(until_min * 60000)
                     hid = add_quota_brake(store, target, reason, until_ms, args.get("substitute"))
@@ -1259,6 +1284,9 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                 ok_rel = release_hold(store, hid)
                 return compact("task", ok=ok_rel, summary=f"released hold#{hid}" if ok_rel else f"hold#{hid} not active")
             if action == "reply":
+                want_cancel = _strict_bool(args, "cancel")
+                want_approve = _strict_bool(args, "approve_once")
+                want_requeue = _strict_bool(args, "requeue")
                 tid = int(args["title"])
                 trow = store.get_task(tid)
                 if not trow:
@@ -1268,20 +1296,20 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                     return compact("task", ok=False, task=tid, summary="reply text required")
                 try:
                     rev = store.increment_ruling_rev(tid, body)
-                    if args.get("cancel"):
+                    if want_cancel:
                         info = _cancel_task(store, tid, f"ruling#{rev}: cancelled")
                         return compact("task", ok=True, task=tid, state="cancelled", summary=f"reply ruling#{rev} cancelled t-{tid}", extra={**info, "ruling_rev": rev})
                 except RuntimeError as exc:
                     return compact("task", ok=False, task=tid, summary=str(exc))
                 send_message(store, "operator", tid, body[:MAX_MESSAGE_CHARS])
-                if args.get("approve_once"):
+                if want_approve:
                     with store.tx() as conn:
                         raw_sp = conn.execute("SELECT spec_json FROM task WHERE id = ?", (tid,)).fetchone()
                         sp = json.loads(raw_sp["spec_json"]) if raw_sp else {}
                         sp["paid_consent"] = True
                         sp["paid_consent_once"] = True
                         conn.execute("UPDATE task SET spec_json = ? WHERE id = ?", (json.dumps(sp), tid))
-                if args.get("requeue") or args.get("approve_once"):
+                if want_requeue or want_approve:
                     with store.tx() as conn:
                         unres = _unresolved_task_reason(conn, tid)
                         if unres:
@@ -1337,7 +1365,7 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
             if len(body) > MAX_MESSAGE_CHARS:
                 return compact("send", ok=False, task=tid, summary=f"message body exceeds {MAX_MESSAGE_CHARS} chars")
             sender = str(args.get("sender") or "operator")
-            if args.get("now"):
+            if _strict_bool(args, "now"):
                 att = store.query_one("SELECT id, steer_mode FROM attempt WHERE task = ? AND ended IS NULL ORDER BY id DESC LIMIT 1", (tid,))
                 if att:
                     sm = str(att["steer_mode"] or "none")
@@ -1385,10 +1413,10 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                 return compact("gate", ok=res["ok"], head=res.get("introducing_commit"),
                                summary=f"introducing={str(res.get('introducing_commit') or 'none')[:12]} escapes={len(res.get('escaped_receipts', []))}",
                                extra=res)
-            if args.get("merge"):
+            if _strict_bool(args, "merge"):
                 res = merge_gate(store, int(args["task"]), Path(args.get("cwd") or Path.cwd()).resolve(), root,
                                  target_branch=str(args.get("target") or "main"),
-                                 require_independent_review=bool(args.get("require_review")),
+                                 require_independent_review=_strict_bool(args, "require_review"),
                                  check_argv=_split_check(args.get("check")))
                 return compact("gate", ok=res["ok"], task=int(args["task"]), head=res.get("head"),
                                gate_passed=res["ok"], summary=res.get("reason") or f"merged into {res.get('target')}")
@@ -1447,7 +1475,7 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
             if args.get("show") is not None:
                 tid = int(args["show"])
                 cp_text = store.render_checkpoint(tid)
-                extra = {"checkpoint": cp_text} if args.get("full") else {"checkpoint_bytes": len(cp_text.encode("utf-8"))}
+                extra = {"checkpoint": cp_text} if _strict_bool(args, "full") else {"checkpoint_bytes": len(cp_text.encode("utf-8"))}
                 if args.get("events"):
                     extra["events"] = store.list_events(tid, limit=int(args["events"]))
                 return compact("status", ok=True, task=tid,

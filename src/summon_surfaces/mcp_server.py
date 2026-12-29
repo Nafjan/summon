@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -96,6 +97,48 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {t["name"]: t["inputSchema"] for t in TOOLS}
+
+
+def _validate_tool_args(name: str, raw_args: Any) -> tuple[dict[str, Any] | None, str | None]:
+    schema = _TOOL_SCHEMAS.get(name)
+    if schema is None:
+        return None, f"unknown tool: {name}"
+    if raw_args is None:
+        args: dict[str, Any] = {}
+    elif isinstance(raw_args, dict):
+        args = raw_args
+    else:
+        return None, "arguments must be an object"
+    props = schema.get("properties") or {}
+    for rk in schema.get("required") or ():
+        if rk not in args or args[rk] is None:
+            return None, f"missing required argument: {rk}"
+    for k, v in args.items():
+        if k not in props:
+            return None, f"unknown argument: {k}"
+        t = props[k].get("type")
+        if t == "boolean":
+            if not isinstance(v, bool):
+                return None, f"invalid type for {k}: expected boolean"
+        elif t == "string":
+            if not isinstance(v, str):
+                return None, f"invalid type for {k}: expected string"
+        elif t == "integer":
+            if not isinstance(v, int) or isinstance(v, bool):
+                return None, f"invalid type for {k}: expected integer"
+        elif t == "number":
+            if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v):
+                return None, f"invalid type for {k}: expected number"
+        elif t == "array":
+            if not isinstance(v, list):
+                return None, f"invalid type for {k}: expected array"
+            item_t = (props[k].get("items") or {}).get("type")
+            if item_t == "integer" and not all(isinstance(x, int) and not isinstance(x, bool) for x in v):
+                return None, f"invalid array item type for {k}: expected integer"
+    return args, None
+
+
 def serialize_rpc(resp: dict[str, Any]) -> str:
     """Compact wire serializer used by BOTH serve_stdio() and ci_gates.py."""
     return json.dumps(resp, separators=(",", ":"))
@@ -123,15 +166,20 @@ def handle_rpc(msg: Any) -> dict[str, Any] | None:
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}}
     if method == "tools/call":
-        name = str(params.get("name") or "")
-        args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        raw_name = params.get("name")
+        if not isinstance(raw_name, str) or not raw_name:
+            return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "invalid tool name"}}
+        name = raw_name
+        args, v_err = _validate_tool_args(name, params.get("arguments"))
+        if v_err is not None or args is None:
+            return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": v_err or "invalid arguments"}}
         try:
             if name == "summon_guide":
                 out = get_guide(args.get("topic"))
             elif name.startswith("summon_"):
                 out = dispatch_verb(name.removeprefix("summon_"), args)
             else:
-                out = {"ok": False, "summary": f"unknown tool: {name}"}
+                return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"unknown tool: {name}"}}
             return {
                 "jsonrpc": "2.0", "id": mid,
                 "result": {"content": [{"type": "text", "text": json.dumps(out, separators=(",", ":"))}], "isError": not out.get("ok", True)},

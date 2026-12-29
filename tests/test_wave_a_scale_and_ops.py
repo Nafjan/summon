@@ -1597,4 +1597,81 @@ def test_wave_a9_after_reconcile_prelaunch_containment_and_fallback_evidence(
         assert ev_ls["cleanup_verified"] is False and ev_ls["contained"] is False and ev_ls["uncontained_fallback"] is False
 
 
+def test_wave_a11_mcp_strict_schema_and_literal_bool_approval(tmp_path: Path) -> None:
+    from summon_core.capacity import admit_and_reserve
+    from summon_core.contract import dispatch_verb
+    from summon_core.lease import FAR_FUTURE_MS
+    from summon_surfaces.mcp_server import handle_rpc, serialize_rpc
+
+    repo = tmp_path / "r_a11"
+    repo.mkdir()
+    sr = repo / ".summon"
+    with open_store(sr) as st:
+        st.upsert_account("a1", "claude", "default:claude", slots=1, auth="authenticated")
+        t_paid = st.add_task({"title": "paid", "prompt": "spend", "cwd": str(repo), "requires_paid": True, "cli": "claude"})
+        st.set_task_state(t_paid, "held", reason="MANUAL_REQUIRED: first paid spend requires explicit consent")
+        t_pin = st.add_task({"title": "pinned", "prompt": "p", "cwd": str(repo), "cli": "claude"})
+        a_pin = int(st._conn.execute(
+            "INSERT INTO attempt(task, account, started, ended, phase) VALUES (?, 'a1', 1, 2, 'cleanup_unverified')",
+            (t_pin,),
+        ).lastrowid)
+        st.set_task_state(t_pin, "unknown")
+        st._conn.execute("INSERT INTO lease(resource, holder, fence, expires, indeterminate) VALUES ('session:claude:s-a11', ?, 1, ?, 1)", (a_pin, FAR_FUTURE_MS))
+        st._conn.commit()
+
+    def _call(name: str, arguments: dict) -> dict:
+        return handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
+
+    # String "false" and int 1 MUST be rejected by MCP before dispatch with zero mutation
+    for bad_val in ("false", 1):
+        resp = _call("summon_task", {"action": "reply", "cwd": str(repo), "title": str(t_paid), "prompt": "no", "approve_once": bad_val})
+        assert resp["error"]["code"] == -32602
+        with open_store(sr) as st:
+            row = st.get_task(t_paid)
+            assert row["state"] == "held" and int(row["ruling_rev"] or 0) == 0
+            assert "paid_consent" not in row["spec"]
+            dec, _, _ = admit_and_reserve(st, t_paid, "dead:1", free_ram_mb=4096)
+            assert dec.action == "wait" and "not queued" in dec.reason
+
+    # Unknown confirm_dead (string or bool) MUST be rejected by MCP; pinned lease untouched
+    for bad_cd in ("false", True):
+        r_cd = _call("summon_task", {"action": "reconcile", "cwd": str(repo), "title": str(t_pin), "requeue": True, "confirm_dead": bad_cd})
+        assert r_cd["error"]["code"] == -32602 and "confirm_dead" in r_cd["error"]["message"]
+    with open_store(sr) as st:
+        assert st.query_one("SELECT 1 FROM lease WHERE holder = ?", (a_pin,)) is not None
+
+    # Wrong types for integer, array item, and missing required cwd MUST return -32602
+    assert _call("summon_send", {"cwd": str(repo), "recipient": True, "body": "hi"})["error"]["code"] == -32602
+    assert _call("summon_task", {"action": "add", "cwd": str(repo), "after": [True]})["error"]["code"] == -32602
+    assert _call("summon_task", {"action": "list"})["error"]["code"] == -32602
+
+    # Direct dispatch_verb rejects non-boolean approve_once BEFORE mutating ruling_rev or consent
+    dv_bad = dispatch_verb("task", {"action": "reply", "title": str(t_paid), "prompt": "no", "approve_once": "false", "cwd": str(repo)}, state_root=sr)
+    assert dv_bad["ok"] is False and dv_bad["reason"] == "invalid_argument_type"
+    with open_store(sr) as st:
+        row = st.get_task(t_paid)
+        assert row["state"] == "held" and int(row["ruling_rev"] or 0) == 0
+        assert "paid_consent" not in row["spec"]
+
+    # Literal boolean False keeps task held without granting consent
+    r_false = _call("summon_task", {"action": "reply", "cwd": str(repo), "title": str(t_paid), "prompt": "hold on", "approve_once": False})
+    assert r_false["result"]["isError"] is False
+    with open_store(sr) as st:
+        row = st.get_task(t_paid)
+        assert row["state"] == "held" and "paid_consent" not in row["spec"]
+        dec, _, _ = admit_and_reserve(st, t_paid, "dead:2", free_ram_mb=4096)
+        assert dec.action == "wait" and "not queued" in dec.reason
+
+    # Literal boolean True grants one-time consent and queues task
+    r_true = _call("summon_task", {"action": "reply", "cwd": str(repo), "title": str(t_paid), "prompt": "approved", "approve_once": True})
+    assert r_true["result"]["isError"] is False
+    with open_store(sr) as st:
+        row = st.get_task(t_paid)
+        assert row["state"] == "queued" and row["spec"].get("paid_consent") is True and row["spec"].get("paid_consent_once") is True
+
+    # Wire size cap untouched
+    tlist = handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    assert len(serialize_rpc(tlist).encode("utf-8")) < 2500
+
+
 
