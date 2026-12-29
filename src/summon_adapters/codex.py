@@ -36,6 +36,10 @@ def _parse_rate_limits(payload: dict[str, Any], *, source: str = "codex_app_serv
     return windows
 
 
+def _completed(ev: dict[str, Any]) -> bool:
+    return str(ev.get("status", "completed")).lower() in ("completed", "success", "succeeded")
+
+
 class CodexAdapter:
     name = "codex"
     supports_read_only = True
@@ -63,7 +67,7 @@ class CodexAdapter:
         sandbox = "read-only" if req.permission == "read-only" else "workspace-write"
         if sid:
             # Preserve explicit sandbox permission on non-live exec resume (Seat 3 Crit #3)
-            argv.extend(["exec", "resume", "--json"])
+            argv.extend(["exec", "resume", "--json", "--skip-git-repo-check"])
             argv.extend(["--dangerously-bypass-approvals-and-sandbox"] if req.permission == "full" else ["-c", f"sandbox_mode={sandbox}"])
             argv.extend([sid, "-"])
             return TurnCommand(argv=argv, env=env, stdin_text=req.prompt)
@@ -101,9 +105,9 @@ class CodexAdapter:
                 return StreamEvent("text", session_id=sid, text=str(it.get("text") or ""))
             if it.get("type") != "reasoning":
                 return StreamEvent("tool_end", session_id=sid, tool_name=str(it.get("type") or "tool"))
-        if etype == "turn.completed":
+        if etype == "turn.completed" and _completed(ev):
             return StreamEvent("result", session_id=sid, model=model, effort=effort, usage=ev["usage"] if isinstance(ev.get("usage"), dict) else {})
-        if etype in ("turn.failed", "error"):
+        if etype in ("turn.failed", "turn.completed", "error"):
             err_obj = ev.get("error")
             msg = str(err_obj.get("message") if isinstance(err_obj, dict) else (err_obj or ev.get("message") or "turn failed"))
             return StreamEvent("error", session_id=sid, text=msg, is_error=True, error_kind="provider_error")
@@ -114,7 +118,7 @@ class CodexAdapter:
         usage: dict[str, Any] = {}
         served_model = sid = effort_served = None
         proof = "absent"
-        failed = seen_completed = seen_msg = False
+        failed = seen_completed = False
         for line in stdout.splitlines():
             s = line.strip()
             if not s.startswith("{"):
@@ -138,6 +142,9 @@ class CodexAdapter:
                     effort_served = p["effort"]
             elif etype == "turn.completed":
                 seen_completed = True
+                failed |= not _completed(ev)
+                if isinstance(ev.get("effort"), str) and ev["effort"]:
+                    effort_served = ev["effort"]
                 if isinstance(ev.get("usage"), dict):
                     usage = ev["usage"]
             elif etype in ("turn.failed", "error"):
@@ -145,7 +152,6 @@ class CodexAdapter:
                 err_obj = ev.get("error")
                 err_msg = str(err_obj.get("message") if isinstance(err_obj, dict) else (err_obj or ev.get("message") or "turn failed"))
             elif etype == "item.completed" and isinstance(ev.get("item"), dict) and ev["item"].get("type") == "agent_message":
-                seen_msg = True
                 last_text = str(ev["item"].get("text") or last_text)
         # Positive completion required: exit 0 without turn.completed fails closed
         if exit_code == 0 and not failed and not seen_completed:

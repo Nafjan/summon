@@ -102,70 +102,69 @@ class AgyAdapter:
             return None
         if not isinstance(ev, dict):
             return None
-        sid = str(ev["conversation_id"]) if isinstance(ev.get("conversation_id"), str) and ev["conversation_id"] else None
-        model = None
-        for k in ("served_model", "canonicalModel", "model"):
-            if isinstance(ev.get(k), str) and ev[k].strip():
-                model = ev[k].strip()
-                break
-        if ev.get("is_error") or ev.get("type") == "error" or str(ev.get("status") or "").upper() in ("ERROR", "INTERRUPTED"):
-            return StreamEvent("error", session_id=sid, model=model, is_error=True, error_kind="interrupted" if "INTERRUPT" in str(ev.get("status") or "").upper() else "provider_error")
-        if isinstance(ev.get("result"), str) or isinstance(ev.get("response"), str):
-            return StreamEvent("result", session_id=sid, model=model, text=str(ev.get("result") or ev.get("response") or ""),
+        if ev.get("event") == "step_update" and isinstance(ev.get("step_update"), dict):
+            step = ev["step_update"]
+            sid = step.get("conversation_id")
+            state = str(step.get("state") or "").upper()
+            if str(step.get("step_type")).lower() == "tool" and state in ("ACTIVE", "DONE"):
+                return StreamEvent("tool_start" if state == "ACTIVE" else "tool_end",
+                                   session_id=sid, tool_name=str(step.get("tool_name") or "tool"))
+            return StreamEvent("text", session_id=sid, text=step.get("text_delta"))
+        if ev.get("event") == "init" and isinstance(ev.get("init"), dict):
+            ev = {**ev, **ev["init"]}
+            ev.pop("model", None)  # init.model echoes the request, not service evidence.
+        nested = ev.get("event") == "result" and isinstance(ev.get("result"), dict)
+        if nested:
+            ev = {**ev, **ev["result"]}
+        sid = ev.get("conversation_id") if isinstance(ev.get("conversation_id"), str) else None
+        model = next((ev[k].strip() for k in ("served_model", "canonicalModel", "model")
+                      if isinstance(ev.get(k), str) and ev[k].strip()), None)
+        effort = ev.get("effort") if isinstance(ev.get("effort"), str) else None
+        status = str(ev.get("status") or "").upper()
+        if (ev.get("is_error") or ev.get("error") or ev.get("type") == "error"
+                or (nested or status) and status != "SUCCESS"):
+            return StreamEvent("result" if nested else "error", session_id=sid, model=model, is_error=True,
+                               text=str(ev.get("error") or ev.get("response") or ""),
+                               error_kind="interrupted" if status == "INTERRUPTED" else "provider_error")
+        text = ev.get("response") if nested else ev.get("result", ev.get("response"))
+        if isinstance(text, str):
+            return StreamEvent("result", session_id=sid, model=model, effort=effort, text=text,
                                usage=ev["usage"] if isinstance(ev.get("usage"), dict) else {})
         if isinstance(ev.get("text"), str):
-            return StreamEvent("text", session_id=sid, model=model, text=ev["text"])
-        if sid or model:
-            return StreamEvent("init", session_id=sid, model=model)
-        return StreamEvent("other")
+            return StreamEvent("text", session_id=sid, model=model, effort=effort, text=ev["text"])
+        return StreamEvent("init" if sid or model or ev.get("event") == "init" else "other", session_id=sid, model=model, effort=effort)
 
     def parse_output(self, stdout: str, stderr: str, exit_code: int) -> ParsedTurn:
-        delta_parts: list[str] = []
-        final_result: str | None = None
-        served_model = sid = None
-        proof = "absent"
-        usage: dict[str, Any] = {}
-        is_err = exit_code != 0
+        sid = model = effort = error = None
+        result: StreamEvent | None = None
         for line in stdout.splitlines():
-            s = line.strip()
-            if not s.startswith("{"):
+            event = self.parse_event(line)
+            if event is None:
                 continue
-            try:
-                ev = json.loads(s)
-            except ValueError:
-                continue
-            if not isinstance(ev, dict):
-                continue
-            if not sid and isinstance(ev.get("conversation_id"), str) and ev["conversation_id"]:
-                sid = ev["conversation_id"]
-            if ev.get("served_model"):
-                served_model, proof = str(ev["served_model"]).strip(), "reported"
-            elif served_model is None:
-                for key in ("canonicalModel", "model"):
-                    val = ev.get(key)
-                    if isinstance(val, str) and val.strip():
-                        served_model, proof = val.strip(), "reported"
-                        break
-            if isinstance(ev.get("result"), str):
-                final_result = ev["result"]
-            elif isinstance(ev.get("response"), str):
-                final_result = ev["response"]
-            elif isinstance(ev.get("text"), str):
-                delta_parts.append(ev["text"])
-            if isinstance(ev.get("usage"), dict):
-                usage = ev["usage"]
-            if ev.get("is_error") or ev.get("type") == "error" or str(ev.get("status") or "").upper() in ("ERROR", "INTERRUPTED"):
-                is_err = True
-        full_text = final_result if final_result is not None else ("".join(delta_parts).strip() or stdout.strip() or stderr.strip())
-        err_kind = None
-        if is_err:
-            low = f"{full_text}\n{stderr}".lower()
-            err_kind = "auth_expired" if any(k in low for k in ("login", "auth", "401")) else (
-                "rate_limited" if any(k in low for k in ("429", "quota")) else "provider_error"
-            )
-        return ParsedTurn(ok=not is_err, text=full_text, summary=truncate_summary(full_text),
-                          served_model=served_model, served_vendor=canonical_vendor(served_model),
-                          proof=proof, error_kind=err_kind, usage=usage, session_id=sid)
+            sid = sid or event.session_id
+            model = event.model or model
+            effort = event.effort or effort
+            if event.is_error:
+                error = event
+            elif event.kind == "result":
+                result = event
+            elif event.kind in ("text", "init", "tool_start", "tool_end"):
+                result = None
+        terminal = error or result
+        text = (terminal.text or "") if terminal else ""
+        kind = None
+        if exit_code or error or not text.strip():
+            low = f"{error.text if error else ''}\n{stderr}".lower()
+            if any(k in low for k in ("login", "auth", "401")):
+                kind = "auth_expired"
+            elif any(k in low for k in ("429", "quota")):
+                kind = "rate_limited"
+            else:
+                kind = error.error_kind if error else "provider_error" if exit_code else "no_result_event"
+        return ParsedTurn(ok=kind is None, text=text, summary=truncate_summary(text or stderr or kind or ""),
+                          served_model=model, served_vendor=canonical_vendor(model), effort_served=effort,
+                          proof="reported" if model else "absent", error_kind=kind,
+                          usage=result.usage if result else {}, session_id=sid)
 
     def probe_auth(self, account_home: str | None = None) -> AuthStatus:
         exe = shutil.which("agy")
