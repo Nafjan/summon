@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from typing import Any
 
@@ -10,6 +11,13 @@ from summon_core.proc import is_process_alive, verify_descendants_dead
 from summon_core.store import Store, now_ms
 
 DEFAULT_MAX_UNREAD = 10
+
+
+def max_unread_wip() -> int:
+    raw = os.environ.get("SUMMON_MAX_WIP")
+    if raw and raw.strip().isdigit():
+        return max(1, int(raw.strip()))
+    return DEFAULT_MAX_UNREAD
 DEFAULT_LEASE_TTL_MS = 10 * 60 * 1000
 AGING_STEP_MIN = 15
 FAR_FUTURE_MS = 4102444800_000  # 2100-01-01 UTC (indeterminate side-effect lock)
@@ -80,9 +88,9 @@ def renew_lease(
     store: Store, resource: str, attempt_id: int, fence: int,
     *, ttl_ms: int = DEFAULT_LEASE_TTL_MS,
 ) -> bool:
-    """Renew only if caller holds exact matching non-expired fencing token."""
-    ts = now_ms()
+    """Renew only if caller holds exact matching non-expired fencing token (clock sampled in-tx)."""
     with store.tx() as conn:
+        ts = now_ms()
         cur = conn.execute(
             """UPDATE lease SET expires = ?
                WHERE resource = ? AND holder = ? AND fence = ? AND expires > ? AND indeterminate = 0""",
@@ -91,9 +99,19 @@ def renew_lease(
         return cur.rowcount == 1
 
 
-def release_leases(store: Store, attempt_id: int, *, conn: sqlite3.Connection | None = None) -> int:
+def release_leases(
+    store: Store, attempt_id: int, *,
+    resource: str | None = None, fence: int | None = None,
+    conn: sqlite3.Connection | None = None,
+) -> int:
     def _do(c: sqlite3.Connection) -> int:
-        cur = c.execute("DELETE FROM lease WHERE holder = ? AND indeterminate = 0", (int(attempt_id),))
+        if resource is not None and fence is not None:
+            cur = c.execute(
+                "DELETE FROM lease WHERE resource = ? AND holder = ? AND fence = ? AND indeterminate = 0",
+                (resource, int(attempt_id), int(fence)),
+            )
+        else:
+            cur = c.execute("DELETE FROM lease WHERE holder = ? AND indeterminate = 0", (int(attempt_id),))
         return int(cur.rowcount)
 
     if conn is not None:
@@ -206,27 +224,34 @@ def effective_priority(base_priority: int, created_ms: int, *, now: int | None =
 
 
 def pick_next_queued(store: Store, *, dispatch_index: int = 0) -> list[dict[str, Any]]:
-    """Order eligible queued tasks (deps satisfied!) with aging & 4th-slot fairness."""
+    """Order eligible queued tasks (deps satisfied!) with aging, 4th-slot fairness, and bulk dep lookup."""
     ts = now_ms()
     rows = store.query("SELECT * FROM task WHERE state = 'queued' ORDER BY created ASC")
+    if not rows:
+        return []
+    dep_rows = store.query(
+        """SELECT a.task, a.predecessor, t.state AS pred_state
+           FROM task_after a
+           JOIN task q ON q.id = a.task AND q.state = 'queued'
+           LEFT JOIN task t ON t.id = a.predecessor"""
+    )
+    deps_by_task: dict[int, list[tuple[int, str | None]]] = {}
+    for dr in dep_rows:
+        deps_by_task.setdefault(int(dr["task"]), []).append((int(dr["predecessor"]), dr["pred_state"]))
+
     eligible: list[dict[str, Any]] = []
     for r in rows:
         tid = int(r["id"])
-        deps = store.query(
-            "SELECT t.state FROM task_after a JOIN task t ON t.id = a.predecessor WHERE a.task = ?",
-            (tid,),
-        )
-        if any(d["state"] not in ("ready", "done", "unverified") for d in deps):
+        deps = deps_by_task.get(tid, [])
+        if any(st_p not in ("ready", "done", "unverified") for _, st_p in deps):
             continue
         spec = json.loads(r["spec_json"])
         # Only allow 'unverified' predecessors for advisory synthesis/review tasks
-        if any(d["state"] == "unverified" for d in deps) and spec.get("role") not in ("synth", "review"):
+        if any(st_p == "unverified" for _, st_p in deps) and spec.get("role") not in ("synth", "review"):
             continue
         d_item = dict(r)
         d_item["spec"] = spec
-        d_item["after"] = [
-            int(p["predecessor"]) for p in store.query("SELECT predecessor FROM task_after WHERE task = ?", (tid,))
-        ]
+        d_item["after"] = [pid for pid, _ in deps]
         d_item["effective_priority"] = effective_priority(d_item["priority"], d_item["created"], now=ts)
         eligible.append(d_item)
 

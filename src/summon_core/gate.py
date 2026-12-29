@@ -214,7 +214,7 @@ def merge_gate(
         anc = _git(["merge-base", "--is-ancestor", old_target, new_sha], repo_cwd, check=False)
         if anc.returncode != 0:
             return {"ok": False, "reason": "non-fast-forward target update rejected"}
-        # Re-validate state, head, latest attempt, receipt & ruling_rev inside BEGIN IMMEDIATE right before ref update!
+        # Short tx 1: revalidate state, head, latest attempt, receipt & ruling_rev before Git I/O
         with store.tx() as conn:
             tr = conn.execute("SELECT state, head, ruling_rev FROM task WHERE id = ?", (int(task_id),)).fetchone()
             if not tr or tr["state"] not in ("ready", "done") or tr["head"] != task["head"]:
@@ -233,14 +233,17 @@ def merge_gate(
                     or cur_rec["sha"] != task["head"]
                     or int(cur_rec["ruling_rev"] or 0) != int(tr["ruling_rev"] or 0)):
                 return {"ok": False, "reason": "latest head_green receipt changed or failed during prospective merge"}
-            if checked == target_branch:
-                ff = _git(["merge", "--ff-only", new_sha], repo_cwd, check=False)
-                if ff.returncode != 0:
-                    return {"ok": False, "reason": f"fast-forward failed: {ff.stderr.strip()}"}
-            else:
-                upd = _git(["update-ref", ref_name, new_sha, old_target], repo_cwd, check=False)
-                if upd.returncode != 0:
-                    return {"ok": False, "reason": f"atomic update-ref failed (target moved): {upd.stderr.strip()}"}
+        # Perform Git ref update OUTSIDE BEGIN IMMEDIATE so slow Git I/O never stalls fleet SQLite writes
+        if checked == target_branch:
+            ff = _git(["merge", "--ff-only", new_sha], repo_cwd, check=False)
+            if ff.returncode != 0:
+                return {"ok": False, "reason": f"fast-forward failed: {ff.stderr.strip()}"}
+        else:
+            upd = _git(["update-ref", ref_name, new_sha, old_target], repo_cwd, check=False)
+            if upd.returncode != 0:
+                return {"ok": False, "reason": f"atomic update-ref failed (target moved): {upd.stderr.strip()}"}
+        # Short tx 2: record merged completion
+        with store.tx() as conn:
             conn.execute("UPDATE task SET state = 'done', head = ?, reason = ? WHERE id = ?",
                          (new_sha, f"merged into {target_branch}", int(task_id)))
             store.append_event("task.state", {"state": "done", "head": new_sha, "reason": f"merged into {target_branch}"},

@@ -11,10 +11,11 @@ from typing import Any
 
 from summon_core import __version__
 from summon_core.contract import default_state_root, dispatch_verb, open_store
-from summon_setup.accounts import add_account, check_accounts, load_accounts
+from summon_setup.accounts import add_account, check_accounts, format_reauth_command, load_accounts
 from summon_setup.advisor import advise
 from summon_setup.canary import run_cli_canary
 from summon_setup.detect import discover_environment
+from summon_setup.doctor import run_doctor
 from summon_setup.installer import install_cli
 from summon_setup.skill_install import install_pointer_skill
 from summon_surfaces.guide import get_guide
@@ -193,6 +194,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     psu = sub.add_parser("setup", help="Discovery, consent-gated CLI/skill install, canary, advisor")
     psu.add_argument("--dry-run", action="store_true")
+    psu.add_argument("--doctor", action="store_true")
     psu.add_argument("--probe-quota", action="store_true")
     psu.add_argument("--canary")
     psu.add_argument("--account")
@@ -209,7 +211,7 @@ def build_parser() -> argparse.ArgumentParser:
     psu.add_argument("--json", action="store_true")
 
     pa = sub.add_parser("accounts", help="Manage isolated multi-account registry")
-    pa.add_argument("action", choices=["list", "add", "check"], nargs="?", default="list")
+    pa.add_argument("action", choices=["list", "add", "check", "reauth"], nargs="?", default="list")
     pa.add_argument("alias", nargs="?")
     pa.add_argument("--cli")
     pa.add_argument("--home")
@@ -248,6 +250,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("ok") else 1
 
     if args.cmd == "setup":
+        if args.doctor:
+            out = run_doctor(default_state_root(Path(args.cwd)))
+            if args.json:
+                print(json.dumps(out, indent=2))
+            else:
+                print(out["summary"])
+                for f in out["findings"]:
+                    print(f"  [{f['sev']}] {f['kind']}: {f['detail']}")
+            return 0 if out["ok"] else 1
         if args.canary:
             acct_home = None
             if args.account:
@@ -293,6 +304,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "accounts":
+        if args.action == "reauth":
+            if not args.alias:
+                print("accounts reauth requires ALIAS", file=sys.stderr)
+                return 2
+            out = format_reauth_command(args.alias)
+            print(json.dumps(out, indent=2) if args.json else out["summary"])
+            return 0 if out.get("ok") else 1
         if args.action == "add":
             if not args.alias or not args.cli:
                 print("accounts add requires ALIAS and --cli", file=sys.stderr)

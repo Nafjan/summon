@@ -141,6 +141,7 @@ def check_accounts(
                 "home_present": exists,
                 "auth_status": auth.status,
                 "auth_detail": auth.detail,
+                "auth_expiry": "unknown",
                 "cli_default_model": mstate["cli_default_model"],
                 "model_warnings": mstate["model_warnings"],
                 "quota": quotas,
@@ -151,6 +152,44 @@ def check_accounts(
                 "cli": info.get("cli"),
                 "auth_status": "unknown",
                 "auth_detail": str(exc)[:120],
+                "auth_expiry": "unknown",
                 "quota": [],
             })
     return rows
+
+
+_LOGIN_CMDS = {
+    "claude": "claude auth login",
+    "codex": "codex login",
+    "agy": "agy auth login",
+    "opencode": "opencode auth login",
+    "kimi": "kimi login",
+}
+
+
+def format_reauth_command(alias: str, *, path: Path | str | None = None) -> dict[str, Any]:
+    """Dry-run print-only isolated re-authentication command (never exposes tokens or modifies files)."""
+    accounts = load_accounts(path)
+    if alias not in accounts:
+        return {"ok": False, "alias": alias, "summary": f"unknown account alias: {alias!r}"}
+    info = accounts[alias]
+    cli = str(info.get("cli") or "")
+    adapter = get_adapter(cli)
+    home = info.get("home")
+    login_cmd = _LOGIN_CMDS.get(cli, f"{cli} login")
+    env_var = adapter.home_env_var
+    if os.name == "nt":
+        env_prefix = f"$env:{env_var}=\"{home}\"; " if (home and env_var) else ""
+    else:
+        env_prefix = f"{env_var}='{home}' " if (home and env_var) else ""
+    full_cmd = f"{env_prefix}{login_cmd}"
+    return {
+        "ok": True,
+        "dry_run": True,
+        "alias": alias,
+        "cli": cli,
+        "home_env_var": env_var,
+        "command": full_cmd,
+        "note": "Quiesce active workers on this alias before logging in to avoid refresh-token races.",
+        "summary": f"reauth {alias}: {full_cmd}",
+    }

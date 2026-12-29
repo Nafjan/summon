@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tomllib
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -14,11 +17,19 @@ from pathlib import Path
 from typing import Any
 
 from summon_adapters import get_adapter
-from summon_core.lease import DEFAULT_MAX_UNREAD, acquire_lease, wip_counts
+from summon_core.lease import DEFAULT_MAX_UNREAD, acquire_lease, max_unread_wip, wip_counts
 from summon_core.store import Store, now_ms
 
 QUOTA_STALE_MS = 6 * 3600 * 1000
 DEFAULT_PIN_MAX_AGE_DAYS = 30
+INFRA_BREAKER_KINDS = frozenset({"provider_error", "spawn_failed", "stdout_drain_incomplete"})
+BREAKER_WINDOW_MS = 15 * 60 * 1000
+BREAKER_COOLDOWN_S = 300.0
+_SIG_UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
+_SIG_SHA_RE = re.compile(r"\b[0-9a-f]{12,64}\b", re.I)
+_SIG_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+_SIG_PATH_RE = re.compile(r"(?:[A-Za-z]:\\|/)[\w./\\-]+")
+_SIG_DUR_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds|min|m)\b", re.I)
 _DEFAULT_CLI_VENDORS = {
     "claude": "anthropic",
     "codex": "openai",
@@ -62,6 +73,23 @@ def probe_memory_mb() -> dict[str, Any]:
             if "MemTotal" in vals:
                 return {"total_mb": vals["MemTotal"], "free_mb": vals.get("MemAvailable", vals.get("MemFree", 0)),
                         "source": "/proc/meminfo"}
+        except Exception:
+            pass
+    elif sys.platform == "darwin":
+        try:
+            tot_raw = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=3).strip()
+            total_mb = int(tot_raw) // (1024 * 1024)
+            vm_out = subprocess.check_output(["vm_stat"], text=True, timeout=3)
+            pm = re.search(r"page size of (\d+) bytes", vm_out)
+            if not pm:
+                return {"total_mb": total_mb, "free_mb": None, "source": "sysctl"}
+            page_sz = int(pm.group(1))
+            pages = 0
+            for key in ("Pages free", "Pages speculative", "Pages purgeable"):
+                km = re.search(rf"^{re.escape(key)}:\s+(\d+)", vm_out, re.M)
+                if km:
+                    pages += int(km.group(1))
+            return {"total_mb": total_mb, "free_mb": (pages * page_sz) // (1024 * 1024), "source": "vm_stat"}
         except Exception:
             pass
     return {"total_mb": None, "free_mb": None, "source": "unknown"}
@@ -246,16 +274,26 @@ def _task_block_reason(
     if spec.get("requires_paid") and not spec.get("paid_consent"):
         return ("hold", "MANUAL_REQUIRED: first paid spend requires explicit consent")
     if role not in ("review", "merge", "synth"):
+        wip_cap = max_unread_wip() if max_unread_results == DEFAULT_MAX_UNREAD else max_unread_results
         unread_n = conn.execute("SELECT COUNT(*) FROM task WHERE state IN ('ready', 'unverified')").fetchone()[0]
         running_m = conn.execute(
             """SELECT COUNT(*) FROM task WHERE state = 'running'
                AND COALESCE(json_extract(spec_json, '$.role'), 'maker') NOT IN ('review','merge','synth')"""
         ).fetchone()[0]
-        if int(unread_n) + int(running_m) >= max_unread_results:
-            return ("wait", f"backpressure: unread+reserved={int(unread_n)+int(running_m)}>={max_unread_results}")
+        if int(unread_n) + int(running_m) >= wip_cap:
+            return ("wait", f"backpressure: unread+reserved={int(unread_n)+int(running_m)}>={wip_cap}")
     free = free_ram_mb if free_ram_mb is not None else probe_memory_mb().get("free_mb")
     if free is not None and free < ram_floor_mb:
         return ("wait", f"ram below floor ({free}MB < {ram_floor_mb}MB)")
+    if spec.get("write") and spec.get("cwd"):
+        raw_df = os.environ.get("SUMMON_DISK_FLOOR_MB")
+        disk_floor_mb = int(raw_df.strip()) if (raw_df and raw_df.strip().isdigit()) else 2048
+        try:
+            disk_free_mb = shutil.disk_usage(str(spec["cwd"])).free // (1024 * 1024)
+            if disk_free_mb < disk_floor_mb:
+                return ("wait", f"disk below floor ({disk_free_mb}MB < {disk_floor_mb}MB)")
+        except OSError:
+            pass
     return None
 
 
@@ -274,7 +312,7 @@ def _account_ineligible_reason(
         return f"{alias}: unknown_adapter"
     if not_vendor and _DEFAULT_CLI_VENDORS.get(cli) == not_vendor:
         return f"{alias}: excluded_vendor({not_vendor})"
-    acct_holds = holds.get(alias, [])
+    acct_holds = holds.get(alias, []) + holds.get(cli, [])
     if any(h["kind"] == "safety_hold" for h in acct_holds):
         return f"{alias}: MANUAL_REQUIRED safety_hold"
     brakes = [h for h in acct_holds if h["kind"] == "quota_brake"]
@@ -638,3 +676,135 @@ def count_eligible_accounts(store: Store, task: dict[str, Any]) -> int:
         if _account_ineligible_reason(store._conn, acct, task, holds) is None:
             count += 1
     return count
+
+
+def normalize_error_sig(text: str) -> str:
+    """Redact paths/UUIDs/SHAs/emails/durations while keeping 3-digit HTTP codes & named errors (sig_algo=v1)."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    tail = lines[-1] if lines else "unknown"
+    s = _SIG_UUID_RE.sub("<uuid>", tail)
+    s = _SIG_EMAIL_RE.sub("<email>", s)
+    s = _SIG_PATH_RE.sub("<path>", s)
+    s = _SIG_SHA_RE.sub("<sha>", s)
+    s = _SIG_DUR_RE.sub("<dur>", s)
+    return " ".join(s.split())[:120]
+
+
+def failure_hotspots(store: Store, *, window_min: int = 60, limit: int = 10) -> list[dict[str, Any]]:
+    """Aggregate recent failures by (cli, cli_version, model, error_kind, error_sig)."""
+    cutoff = now_ms() - max(1, int(window_min)) * 60_000
+    rows = store.query(
+        """SELECT ac.cli, COALESCE(a.cli_version, 'unknown') AS cli_version,
+                  COALESCE(a.served, a.asked, 'default') AS model,
+                  a.error AS error_kind, COALESCE(a.error_sig, '') AS error_sig,
+                  COUNT(*) AS cnt, MAX(a.ended) AS last_seen,
+                  COUNT(DISTINCT a.account) AS accounts, MAX(a.id) AS sample_attempt_id
+           FROM attempt a JOIN account ac ON ac.alias = a.account
+           WHERE a.ended IS NOT NULL AND a.ended >= ? AND a.error IS NOT NULL
+           GROUP BY ac.cli, cli_version, model, a.error, error_sig
+           ORDER BY cnt DESC, last_seen DESC LIMIT ?""",
+        (cutoff, max(1, int(limit))),
+    )
+    return [dict(r) for r in rows]
+
+
+def check_and_trip_infra_breaker(
+    store: Store, account_alias: str, cli: str, error_kind: str | None,
+    error_sig: str | None, attempt_id: int,
+) -> list[str]:
+    """Ratio-based infra breaker (>=3 failures AND >=50% over 15m); skips rate_limited/auth_expired."""
+    if not error_kind or error_kind not in INFRA_BREAKER_KINDS:
+        return []
+    cutoff = now_ms() - BREAKER_WINDOW_MS
+    tripped: list[str] = []
+    for scope_key, where_sql, param in (
+        (account_alias, "a.account = ?", account_alias),
+        (cli, "ac.cli = ?", cli),
+    ):
+        stat = store.query_one(
+            f"""SELECT COUNT(*) AS total,
+                       SUM(CASE WHEN a.error = ? THEN 1 ELSE 0 END) AS fails
+                FROM attempt a JOIN account ac ON ac.alias = a.account
+                WHERE {where_sql} AND a.ended IS NOT NULL AND a.ended >= ?""",
+            (error_kind, param, cutoff),
+        )
+        total = int((stat["total"] if stat else 0) or 0)
+        fails = int((stat["fails"] if stat else 0) or 0)
+        if fails >= 3 and total > 0 and (fails / total) >= 0.5:
+            ts = now_ms()
+            existing = store.query_one(
+                "SELECT id FROM hold WHERE kind = 'cooldown' AND target = ? AND active = 1 AND until_ms > ?",
+                (scope_key, ts),
+            )
+            if not existing:
+                reason = f"breaker({error_kind} {fails}/{total} sig={error_sig or 'n/a'} sample=a-{attempt_id})"
+                add_cooldown(store, scope_key, reason, duration_s=BREAKER_COOLDOWN_S)
+                store.append_event(
+                    "wake.circuit_open",
+                    {"target": scope_key, "error_kind": error_kind, "fails": fails, "total": total,
+                     "error_sig": error_sig, "sample_attempt_id": int(attempt_id)},
+                )
+                tripped.append(scope_key)
+    return tripped
+
+
+_VER_CACHE: dict[tuple[str, int, int], str] = {}
+_SEMVER_RE = re.compile(r"\b(\d+\.\d+(?:\.\d+)?)(?:[-+]([A-Za-z0-9.-]+))?\b")
+
+
+def normalize_version(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    m = _SEMVER_RE.search(raw)
+    if not m:
+        return None
+    return f"{m.group(1)}-{m.group(2)}" if m.group(2) else m.group(1)
+
+
+def probe_cli_version_cached(cli: str) -> str | None:
+    """Return normalized semver cached by (exe_path, mtime_ns, size) to avoid 80x spawns."""
+    exe = shutil.which(cli)
+    if not exe:
+        return None
+    try:
+        st = os.stat(exe)
+        key = (exe, int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+    if key in _VER_CACHE:
+        return _VER_CACHE[key]
+    try:
+        p = subprocess.run([exe, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
+        raw = ((p.stdout or "") + "\n" + (p.stderr or "")).strip()
+        ver = normalize_version(raw) or (raw.splitlines()[0][:60] if raw else None)
+    except Exception:
+        ver = None
+    if ver:
+        _VER_CACHE[key] = ver
+    return ver
+
+
+def check_cli_version_drift(cli: str, caps_path: Path | None = None) -> dict[str, Any] | None:
+    """Compare live cached semver against latest tested canary entry (warn-only)."""
+    live = probe_cli_version_cached(cli)
+    if not live:
+        return None
+    fp = caps_path or Path(os.environ.get("SUMMON_CAPABILITIES_FILE") or (Path.home() / ".agents" / "capabilities.json"))
+    if not fp.exists():
+        return None
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+        entries = [v for k, v in (data.get("clis") or {}).items() if isinstance(v, dict) and v.get("cli") == cli]
+    except (OSError, ValueError):
+        return None
+    if not entries:
+        return None
+    latest = max(entries, key=lambda e: int(e.get("tested_at_ms") or 0))
+    tested = normalize_version(str(latest.get("version") or "")) or str(latest.get("version") or "")
+    if not tested:
+        return None
+    live_mm = ".".join(live.split("-")[0].split(".")[:2])
+    tested_mm = ".".join(tested.split("-")[0].split(".")[:2])
+    if live_mm != tested_mm:
+        return {"cli": cli, "live_version": live, "tested_version": tested, "kind": "cli_version_drift"}
+    return None

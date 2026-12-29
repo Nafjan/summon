@@ -393,11 +393,19 @@ class Store:
     def _init_pragmas_and_schema(self) -> None:
         cur = self._conn.cursor()
         if str(self.path) != ":memory:":
-            # Honor explicit journal mode override; default WAL on >=3.51.3 or DELETE on older builds
-            mode = os.environ.get("SUMMON_JOURNAL_MODE")
-            if not mode:
+            # Allowlist journal mode (default WAL on >=3.51.3 or DELETE on older builds)
+            raw_mode = os.environ.get("SUMMON_JOURNAL_MODE")
+            if raw_mode is not None:
+                mode = raw_mode.strip().upper()
+                if mode not in ("DELETE", "WAL"):
+                    raise ValueError(f"unsupported SUMMON_JOURNAL_MODE: {raw_mode!r} (expected DELETE or WAL)")
+                if mode == "WAL" and not self.wal_reset_safe:
+                    raise ValueError(f"WAL mode requires SQLite >= 3.51.3 (found {self.sqlite_version})")
+            else:
                 mode = "WAL" if self.wal_reset_safe else "DELETE"
-            cur.execute(f"PRAGMA journal_mode={mode}")
+            effective = str(cur.execute(f"PRAGMA journal_mode={mode}").fetchone()[0]).upper()
+            if effective != mode:
+                raise RuntimeError(f"failed to enforce journal_mode={mode} (got {effective})")
         cur.execute("PRAGMA foreign_keys=ON")
         cur.execute("PRAGMA recursive_triggers=ON")
         cur.execute("PRAGMA synchronous=FULL")
@@ -539,6 +547,24 @@ class Store:
             for r in reversed(rows)
         ]
 
+    def list_events_asc(self, task_id: int | None = None, *, since_seq: int = 0, limit: int = 50) -> list[dict[str, Any]]:
+        """Replay events strictly ascending from since_seq (never drops bursts during pagination)."""
+        if task_id is None:
+            rows = self.query(
+                "SELECT seq, at, task, kind, data_json FROM event WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+                (int(since_seq), max(1, int(limit))),
+            )
+        else:
+            rows = self.query(
+                "SELECT seq, at, task, kind, data_json FROM event WHERE task = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+                (int(task_id), int(since_seq), max(1, int(limit))),
+            )
+        return [
+            {"seq": int(r["seq"]), "at": int(r["at"]), "task": r["task"],
+             "kind": r["kind"], "data": json.loads(r["data_json"])}
+            for r in rows
+        ]
+
     def queue_control(
         self, task_id: int, kind: str, body: str = "", *,
         sender: str = "operator", attempt_id: int | None = None,
@@ -643,7 +669,7 @@ class Store:
             return
         vals.append(int(attempt_id))
         with self.tx() as conn:
-            conn.execute(f"UPDATE attempt SET {', '.join(sets)} WHERE id = ?", tuple(vals))
+            conn.execute(f"UPDATE attempt SET {', '.join(sets)} WHERE id = ? AND ended IS NULL", tuple(vals))
 
     def record_task_session(
         self, task_id: int, session_record: dict[str, Any], *,

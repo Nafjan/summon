@@ -16,7 +16,10 @@ from summon_adapters.base import (
     TurnRequest, adapter_interrupt_input, adapter_parse_event,
     adapter_steer_input, adapter_steer_mode, validate_resume_ref,
 )
-from summon_core.capacity import add_cooldown, persist_observed_account_state
+from summon_core.capacity import (
+    add_cooldown, check_and_trip_infra_breaker, normalize_error_sig,
+    persist_observed_account_state, probe_cli_version_cached,
+)
 from summon_core.lease import FAR_FUTURE_MS, acquire_lease, release_leases
 from summon_core.live_codex import run_codex_app_server_turn
 from summon_core.liveness import LivenessTracker
@@ -101,12 +104,16 @@ def _effective_steer_mode(adapter: Any, cmd: Any, *, resumable: bool, resume_ref
     return "none"
 
 
+MAX_RETAINED_BYTES = 16 * 1024 * 1024
+
+
 def _drain_stream(
     pipe, chunks: list[bytes], tracker: LivenessTracker,
     log_fh, log_lock: threading.Lock, line_q: queue.Queue[str] | None = None,
     eof_event: threading.Event | None = None,
 ) -> None:
     buf = b""
+    retained = 0
     try:
         while True:
             chunk = pipe.read1(8192) if hasattr(pipe, "read1") else pipe.read(8192)
@@ -115,7 +122,10 @@ def _drain_stream(
                     eof_event.set()
                 break
             tracker.mark_output()
-            chunks.append(chunk)
+            if retained < MAX_RETAINED_BYTES:
+                keep = chunk[: MAX_RETAINED_BYTES - retained]
+                chunks.append(keep)
+                retained += len(keep)
             with log_lock:
                 log_fh.write(chunk.replace(b"\r\n", b"\n"))
                 log_fh.flush()
@@ -170,7 +180,7 @@ def _finalize_attempt(
     error_kind: str | None, summary: str, exit_code: int, usage: dict[str, Any],
     session_id: str | None = None, effort_served: str | None = None,
     rate_limits: list[Any] | None = None, cred_exp_ms: int | None = None,
-    phase: str | None = None,
+    phase: str | None = None, cli_name: str | None = None,
 ) -> None:
     if error_kind == "auth_expired":
         with store.tx() as conn:
@@ -191,24 +201,29 @@ def _finalize_attempt(
     final_phase = phase or ("checked" if ok else ("cancelled" if error_kind == "cancelled_by_operator" else (
         "interrupted" if error_kind == "interrupted_by_operator" else "failed"
     )))
+    err_sig = normalize_error_sig(summary) if (not ok and error_kind) else None
+    cli_ver = probe_cli_version_cached(cli_name) if cli_name else None
     with store.tx() as conn:
         conn.execute(
             """UPDATE attempt SET served = ?, vendor = ?, proof = ?, ended = ?, error = ?,
                result_json = ?, resume_ref = COALESCE(?, resume_ref),
-               effort_served = COALESCE(?, effort_served), phase = ?, tool = NULL WHERE id = ?""",
+               effort_served = COALESCE(?, effort_served), phase = ?, tool = NULL,
+               error_sig = COALESCE(?, error_sig), cli_version = COALESCE(?, cli_version) WHERE id = ?""",
             (
                 served_model, served_vendor, proof, now_ms(), error_kind,
                 canonical_json({"summary": summary[:1000], "exit_code": exit_code, "usage": usage}),
-                session_id, effort_served, final_phase, attempt_id,
+                session_id, effort_served, final_phase, err_sig, cli_ver, attempt_id,
             ),
         )
         store.expire_attempt_controls(attempt_id, forward_steers_to_mail=True, conn=conn)
         store.append_event(
             "attempt.end",
             {"attempt_id": attempt_id, "ok": ok, "served": served_model, "vendor": served_vendor,
-             "proof": proof, "error": error_kind, "session_id": session_id, "phase": final_phase},
+             "proof": proof, "error": error_kind, "error_sig": err_sig, "session_id": session_id, "phase": final_phase},
             task_id=int(task_id), conn=conn,
         )
+    if not ok and error_kind and cli_name:
+        check_and_trip_infra_breaker(store, account_alias, cli_name, error_kind, err_sig, int(attempt_id))
 
 
 def _fail_early(store: Store, task_id: int, attempt_id: int | None, error_kind: str, summary: str) -> dict[str, Any]:
@@ -322,6 +337,7 @@ def run_attempt(
                 proof=res.get("proof") or "absent", error_kind=res.get("error_kind"),
                 summary=res.get("summary") or "", exit_code=int(res.get("exit_code") or 0),
                 usage=res.get("usage") or {}, session_id=res.get("session_id"), effort_served=res.get("effort_served"),
+                cli_name=account["cli"],
             )
             return {**res, "steer_mode": steer_mode}
         finally:
@@ -557,6 +573,7 @@ def run_attempt(
             error_kind=immediate_abort or graceful_stop or "spawn_failed",
             summary=abort_summary or str(exc)[:180], exit_code=-1, usage={},
             session_id=live_session_id, rate_limits=observed_rates, cred_exp_ms=observed_cred_exp,
+            cli_name=account["cli"],
         )
         raise
     finally:
@@ -582,6 +599,7 @@ def run_attempt(
             ok=False, served_model=first_model_seen, served_vendor=None, proof="reported" if first_model_seen else "absent",
             error_kind=abort_reason, summary=abort_summary or abort_reason, exit_code=exit_code, usage={},
             session_id=live_session_id, rate_limits=observed_rates, cred_exp_ms=observed_cred_exp,
+            cli_name=account["cli"],
         )
         return {"ok": False, "attempt_id": attempt_id, "exit_code": exit_code, "error_kind": abort_reason,
                 "summary": abort_summary or abort_reason, "log_path": str(log_path),
@@ -597,7 +615,7 @@ def run_attempt(
             ok=False, served_model=parsed.served_model, served_vendor=parsed.served_vendor,
             proof=parsed.proof, error_kind="resume_session_mismatch",
             summary=f"resume mismatch: asked={canon_sid!r} got={parsed.session_id!r}",
-            exit_code=exit_code, usage=parsed.usage, session_id=parsed.session_id,
+            exit_code=exit_code, usage=parsed.usage, session_id=parsed.session_id, cli_name=account["cli"],
         )
         return {"ok": False, "attempt_id": attempt_id, "exit_code": exit_code, "error_kind": "resume_session_mismatch",
                 "summary": f"resume mismatch: asked={canon_sid!r} got={parsed.session_id!r}",
@@ -610,7 +628,7 @@ def run_attempt(
         proof=parsed.proof, error_kind=parsed.error_kind, summary=parsed.summary,
         exit_code=exit_code, usage=parsed.usage, session_id=parsed.session_id or live_session_id,
         effort_served=parsed.effort_served, rate_limits=parsed.rate_limits or observed_rates,
-        cred_exp_ms=parsed.credential_expires_at_ms or observed_cred_exp,
+        cred_exp_ms=parsed.credential_expires_at_ms or observed_cred_exp, cli_name=account["cli"],
     )
     return {
         "ok": parsed.ok, "attempt_id": attempt_id, "exit_code": exit_code,
