@@ -358,6 +358,8 @@ def test_wrap_retains_literal_arguments_and_scope_options() -> None:
     assert f"--unit={UNIT}" in wrapped
     assert wrapped[wrapped.index("-p") + 1] in {"TimeoutStopSec=0.25", "TimeoutStopSec=0.25s"}
     assert wrapped[wrapped.index("--") + 1:] == argv
+    helper_unit = "summon-0123456789ab.scope"
+    assert f"--unit={helper_unit}" in proc_linux.wrap(argv, helper_unit)
 
 
 live_linux = pytest.mark.skipif(
