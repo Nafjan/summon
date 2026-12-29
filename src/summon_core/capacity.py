@@ -346,6 +346,36 @@ def _active_holds(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any]]]:
     return by_target
 
 
+def _attempt_event_reconciled(conn: sqlite3.Connection, tid: int, aid: int) -> bool:
+    rows = conn.execute(
+        "SELECT seq, data_json FROM event WHERE task = ? AND kind = 'task.reconciled' ORDER BY seq DESC",
+        (int(tid),),
+    ).fetchall()
+    if not rows:
+        return False
+    ev_row = conn.execute(
+        "SELECT COALESCE(max(seq), 0) AS s FROM event "
+        "WHERE task = ? AND kind IN ('attempt.start', 'attempt.end', 'attempt.reconciled_unknown') "
+        "AND CAST(json_extract(data_json, '$.attempt_id') AS INTEGER) = ?",
+        (int(tid), int(aid)),
+    ).fetchone()
+    att_seq = int(ev_row["s"] if ev_row else 0)
+    for r in rows:
+        rseq = int(r["seq"])
+        if att_seq > 0 and rseq <= att_seq:
+            continue
+        try:
+            d = json.loads(r["data_json"]) if r["data_json"] else {}
+        except ValueError:
+            d = {}
+        aids = d.get("attempt_ids")
+        if isinstance(aids, list) and any(x is not None and int(x) == int(aid) for x in aids):
+            return True
+        if d.get("attempt_id") is not None and int(d["attempt_id"]) == int(aid):
+            return True
+    return False
+
+
 def unresolved_task_attempt_reason(conn: sqlite3.Connection, task_id: int) -> str | None:
     """Return refusal reason if any attempt of task_id is unresolved (even with no lease)."""
     tid = int(task_id)
@@ -368,40 +398,27 @@ def unresolved_task_attempt_reason(conn: sqlite3.Connection, task_id: int) -> st
     ).fetchone()
     if open_att is not None:
         return f"t-{tid} has open attempt#{open_att['id']}"
-    rec_row = conn.execute(
-        "SELECT COALESCE(max(seq), 0) AS s FROM event WHERE task = ? AND kind = 'task.reconciled'",
-        (tid,),
-    ).fetchone()
-    last_rec_seq = int(rec_row["s"] if rec_row else 0)
-    unsettled = conn.execute(
-        "SELECT id, scope_unit, supervisor FROM attempt "
+    unsettled_rows = conn.execute(
+        "SELECT id FROM attempt "
         "WHERE task = ? AND pid IS NULL AND launch_state IN ('spawning', 'aborted') "
-        "ORDER BY id DESC LIMIT 1",
+        "ORDER BY id DESC",
         (tid,),
-    ).fetchone()
-    if unsettled is not None:
-        ev_row = conn.execute(
-            "SELECT COALESCE(max(seq), 0) AS s FROM event WHERE task = ? AND kind IN ('attempt.start', 'attempt.end', 'attempt.reconciled_unknown')",
-            (tid,),
-        ).fetchone()
-        if last_rec_seq <= int(ev_row["s"] if ev_row else 0):
-            return f"t-{tid} has unsettled pre-PID launch on attempt#{unsettled['id']} (reconcile first)"
-    unrec = conn.execute(
+    ).fetchall()
+    for u in unsettled_rows:
+        if not _attempt_event_reconciled(conn, tid, int(u["id"])):
+            return f"t-{tid} has unsettled pre-PID launch on attempt#{u['id']} (reconcile first)"
+    unrec_rows = conn.execute(
         "SELECT id, phase, error FROM attempt "
         "WHERE task = ? AND ("
         "  phase IN ('cleanup_unverified', 'uncertain') "
         "  OR (error IN ('cleanup_unverified', 'supervisor_crashed', 'orphaned_process') AND COALESCE(phase, '') <> 'reconciled')"
-        ") ORDER BY id DESC LIMIT 1",
+        ") ORDER BY id DESC",
         (tid,),
-    ).fetchone()
-    if unrec is not None:
-        ev_row = conn.execute(
-            "SELECT COALESCE(max(seq), 0) AS s FROM event WHERE task = ? AND kind IN ('attempt.end', 'attempt.reconciled_unknown')",
-            (tid,),
-        ).fetchone()
-        if last_rec_seq <= int(ev_row["s"] if ev_row else 0):
-            lbl = "cleanup_unverified" if unrec["phase"] == "cleanup_unverified" else (unrec["error"] or unrec["phase"])
-            return f"t-{tid} has unreconciled {lbl} on attempt#{unrec['id']} (reconcile first)"
+    ).fetchall()
+    for ur in unrec_rows:
+        if not _attempt_event_reconciled(conn, tid, int(ur["id"])):
+            lbl = "cleanup_unverified" if ur["phase"] == "cleanup_unverified" else (ur["error"] or ur["phase"])
+            return f"t-{tid} has unreconciled {lbl} on attempt#{ur['id']} (reconcile first)"
     return None
 
 

@@ -968,20 +968,30 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                 return compact("task", ok=True, task=tid, state="queued", summary=f"requeued t-{tid}")
             if action == "reconcile":
                 tid = int(args["title"])
+                confirm_dead = bool(args.get("confirm_dead"))
                 trow = store.get_task(tid)
                 if not trow:
                     return compact("task", ok=False, task=tid, summary=f"task {tid} not found")
-                if trow["state"] != "unknown":
+                has_merge_claim = store.query_one(
+                    "SELECT 1 FROM lease WHERE resource = ? AND (indeterminate = 1 OR expires > ?)",
+                    (f"merge:{tid}", now_ms()),
+                ) is not None
+                if trow["state"] != "unknown" and not has_merge_claim:
                     return compact("task", ok=False, task=tid, state=trow["state"], summary=f"t-{tid} is {trow['state']}, not unknown")
                 repo_cwd = Path(args.get("cwd") or Path.cwd()).resolve()
-                mc_st = reconcile_merge_claim(store, tid, repo_cwd)
+                mc_st = reconcile_merge_claim(store, tid, repo_cwd, confirm_uncontained_dead=confirm_dead)
                 if mc_st == "active":
-                    return compact("task", ok=False, task=tid, state="unknown", summary=f"refused: merge in progress for t-{tid}")
+                    return compact(
+                        "task", ok=False, task=tid, state=trow["state"],
+                        summary=f"refused: merge in progress or unverified Git child for t-{tid} (for uncontained Linux without a scope, verify no Git/hook process survives and retry with --confirm-dead)",
+                    )
                 if mc_st == "unknown":
-                    return compact("task", ok=False, task=tid, state="unknown",
+                    return compact("task", ok=False, task=tid, state=trow["state"],
                                    summary=f"refused: stranded merge claim for t-{tid} cannot be verified in this repository")
                 if mc_st == "committed":
                     return compact("task", ok=True, task=tid, state="done", summary=f"reconciled committed merge for t-{tid}")
+                if mc_st == "rolled_back" and trow["state"] != "unknown":
+                    return compact("task", ok=True, task=tid, state=trow["state"], summary=f"reconciled rolled-back merge claim for t-{tid}")
                 atts = store.query(
                     """SELECT id, pid, birth, supervisor, scope_unit, launch_state, ended, phase, error
                        FROM attempt
@@ -1023,10 +1033,10 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                     elif a["scope_unit"]:
                         stop_scope_unit(a["scope_unit"])
                     elif sys.platform == "linux" and a["pid"] and not prior_boot:
-                        if not verify_descendants_dead(a["pid"], a["birth"]):
+                        if not verify_descendants_dead(a["pid"], a["birth"]) and not confirm_dead:
                             return compact(
                                 "task", ok=False, task=tid, state="unknown",
-                                summary=f"refused: uncontained Linux attempt#{a['id']} for t-{tid} cannot prove escaped descendants dead without a systemd scope (wait for reboot)",
+                                summary=f"refused: uncontained Linux attempt#{a['id']} for t-{tid} cannot prove escaped descendants dead without a systemd scope (wait for reboot, or verify no descendants remain and retry with --confirm-dead)",
                             )
                 att = atts[0] if atts else None
                 new_st = "queued" if args.get("requeue") else "held"
@@ -1061,9 +1071,11 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                         {
                             "requeue": bool(args.get("requeue")),
                             "attempt_id": int(att["id"]) if att else None,
+                            "attempt_ids": [int(a["id"]) for a in atts],
                             "launch_state": att["launch_state"] if att else None,
                             "birth": att["birth"] if att else None,
                             "scope_unit": att["scope_unit"] if att else None,
+                            **({"operator_confirmed_dead": True} if confirm_dead else {}),
                         },
                         task_id=tid, conn=conn,
                     )
