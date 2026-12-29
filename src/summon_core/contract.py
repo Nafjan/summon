@@ -39,7 +39,7 @@ from summon_core.proc import (
 from summon_core.runner import reconcile_running_attempts, run_attempt
 from summon_core.store import MAX_MESSAGE_CHARS, Store, now_ms
 from summon_core.worktree import (
-    commit_all, create_worktree, dirty_status_checked, git_head, remove_worktree,
+    commit_all, create_worktree, diff_stat, dirty_status_checked, git_head, remove_worktree,
 )
 
 SUMMARY_CAP = 300
@@ -514,6 +514,10 @@ def execute_task(
             store.record_task_session(task_id, prev_sess or {"cli": account["cli"], "account": account["alias"], "cwd": str(run_cwd)},
                                       worktree=str(run_cwd), dirty_files=len(lines_d) if known_d else task.get("dirty_files"))
 
+        if str(spec.get("prompt") or "").strip():
+            if store.query_one("SELECT 1 FROM dialogue WHERE task = ? AND role = 'user'", (int(task_id),)) is None:
+                store.append_dialogue(task_id, "user", str(spec["prompt"]), attempt_id=attempt_id)
+
         res = run_attempt(
             store, task_id, account, prompt, run_cwd, logs_dir,
             permission=permission, model=asked_model, effort=spec.get("effort"),
@@ -584,6 +588,8 @@ def execute_task(
                            reason=ek, extra={**model_extra, "dirty_files": d_files, **({"worktree": str(run_cwd)} if write_mode else {})})
 
         if not res["ok"]:
+            if res.get("failure_excerpt") and res["failure_excerpt"] != (res.get("summary") or ""):
+                model_extra["excerpt"] = res["failure_excerpt"]
             ek = res.get("error_kind") or "attempt failed"
             if ek == "cancelled_by_operator":
                 final_st = _apply_after_stop(store, task_id, attempt_id, "cancelled", "cancelled by operator")
@@ -645,6 +651,10 @@ def execute_task(
         head_sha = base_sha
         if write_mode:
             head_sha = commit_all(run_cwd, f"summon: task t-{task_id}")
+            if base_sha and head_sha and base_sha != head_sha:
+                ds = diff_stat(run_cwd, base_sha, head_sha)
+                if ds:
+                    model_extra["diff"] = ds
             known_after, lines_after = dirty_status_checked(run_cwd)
             if known_after:
                 d_files = len(lines_after)
@@ -664,9 +674,12 @@ def execute_task(
                 if not red["passed"] or red["exit_code"] == 124:
                     msg = f"red_first failed: base check exit={red['exit_code']} on {base_sha[:12]}"
                     final_st = _finish_attempt_state(store, task_id, attempt_id, "failed", msg, head=head_sha)
+                    r_extra = dict(model_extra)
+                    if red.get("failure_excerpt"):
+                        r_extra["excerpt"] = red["failure_excerpt"]
                     return compact("run", ok=False, task=task_id, state=final_st, exit_code=red["exit_code"],
                                    head=head_sha, gate_passed=False, summary=msg, log_path=red["log_path"],
-                                   reason=msg, extra=model_extra or None)
+                                   reason=msg, extra=r_extra or None)
 
             chk = run_check(store, attempt_id, check_argv, run_cwd, logs_dir, stage="head_green", sha=head_sha, ruling_rev=ruling_rev)
             gate_passed = bool(chk["passed"])
@@ -674,6 +687,8 @@ def execute_task(
             final_st = _finish_attempt_state(store, task_id, attempt_id, target_st,
                                              None if gate_passed else f"check failed (exit {chk['exit_code']})", head=head_sha)
             extra = dict(model_extra)
+            if not gate_passed and chk.get("failure_excerpt"):
+                extra["excerpt"] = chk["failure_excerpt"]
             if full:
                 extra["output"] = res.get("full_text")
             return compact(
@@ -966,6 +981,21 @@ def task_status_record(store: Store, row: Any) -> dict[str, Any]:
     if acts:
         rec["next_actions"] = acts
     return rec
+
+
+def _group_fleet_failures(store: Store) -> list[dict[str, Any]]:
+    rows = store.query("SELECT id, state, reason FROM task WHERE state IN ('failed','held') ORDER BY id DESC")
+    buckets: dict[tuple[str, str], list[str]] = {}
+    for r in rows:
+        key = (str(r["state"]), str(r["reason"] or "unknown")[:80])
+        buckets.setdefault(key, []).append(f"t-{int(r['id'])}")
+    groups = [
+        {"state": st_k, "reason": rsn_k, "count": len(ids), "sample_tasks": ids[:3]}
+        for (st_k, rsn_k), ids in buckets.items()
+        if len(ids) >= 2
+    ]
+    groups.sort(key=lambda g: (-g["count"], g["state"], g["reason"]))
+    return groups[:10]
 
 
 def cockpit_lines(store: Store) -> list[str]:
@@ -1404,6 +1434,7 @@ def _dispatch_verb_inner(verb: str, args: dict[str, Any], *, state_root: Path | 
                 except RuntimeError as exc:
                     return compact("task", ok=False, task=tid, summary=str(exc))
                 send_message(store, "operator", tid, body[:MAX_MESSAGE_CHARS])
+                store.append_dialogue(tid, "operator", body)
                 if want_approve:
                     with store.tx() as conn:
                         raw_sp = conn.execute("SELECT spec_json FROM task WHERE id = ?", (tid,)).fetchone()
@@ -1495,8 +1526,11 @@ def _dispatch_verb_inner(verb: str, args: dict[str, Any], *, state_root: Path | 
                         deliv, ok_s = f"refused: {c_row.get('reason') or 'rejected'}", False
                     else:
                         deliv, ok_s = "queued (pending pickup)", False
+                    if ok_s:
+                        store.append_dialogue(tid, "operator", body, attempt_id=int(att["id"]))
                     return compact("send", ok=ok_s, task=tid, summary=f"c{cid} -> t-{tid}: {deliv}", extra={"delivery": deliv, "control_id": cid})
             mid = send_message(store, sender, tid, body, due=args.get("due"))
+            store.append_dialogue(tid, "operator", body)
             return compact("send", ok=True, task=tid, summary=f"m{mid} -> t-{tid}: waits for next turn", extra={"delivery": "waits for next turn"})
 
         if verb == "gate":
@@ -1596,12 +1630,31 @@ def _dispatch_verb_inner(verb: str, args: dict[str, Any], *, state_root: Path | 
             else:
                 rows = store.query(
                     """SELECT * FROM task WHERE state IN ('running','held','unknown','failed','ready','unverified','queued')
-                       ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'held' THEN 1 WHEN 'unknown' THEN 2 WHEN 'failed' THEN 3 WHEN 'queued' THEN 4 ELSE 5 END, id DESC LIMIT 25"""
+                       ORDER BY CASE state WHEN 'running' THEN 0 WHEN 'held' THEN 1 WHEN 'unknown' THEN 2 WHEN 'failed' THEN 3 WHEN 'queued' THEN 4 ELSE 5 END, id DESC LIMIT 100"""
                 )
-                t_recs = [
+                raw_recs = [
                     r_rec for r_rec in (task_status_record(store, r) for r in rows)
                     if r_rec["state"] != "queued" or r_rec.get("eligible_accounts") == 0
                 ]
+                failure_groups = _group_fleet_failures(store)
+                grouped_keys = {(g["state"], g["reason"]) for g in failure_groups}
+                if len(raw_recs) > 15 and grouped_keys:
+                    seen_g: dict[tuple[str, str], int] = {}
+                    t_recs = []
+                    for r_rec in raw_recs:
+                        gk = (str(r_rec.get("state") or ""), str(r_rec.get("why") or "unknown")[:80])
+                        if gk in grouped_keys:
+                            c = seen_g.get(gk, 0)
+                            if c >= 3:
+                                continue
+                            seen_g[gk] = c + 1
+                        t_recs.append(r_rec)
+                else:
+                    t_recs = raw_recs[:25]
+                st_extra: dict[str, Any] = {"lines": lines, "unread_mail": len(unread), "store_event_seq": seq, "tasks": t_recs}
+                if failure_groups:
+                    st_extra["failure_groups"] = failure_groups
+                return compact("status", ok=True, summary="\n".join(lines), extra=st_extra)
             return compact("status", ok=True, summary="\n".join(lines),
                            extra={"lines": lines, "unread_mail": len(unread), "store_event_seq": seq, "tasks": t_recs})
 

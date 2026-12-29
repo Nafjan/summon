@@ -139,6 +139,11 @@ def _validate_tool_args(name: str, raw_args: Any) -> tuple[dict[str, Any] | None
     return args, None
 
 
+def _sparse_envelope(out: dict[str, Any]) -> dict[str, Any]:
+    """Omit top-level None fields on MCP wire replies to save caller tokens."""
+    return {k: v for k, v in out.items() if v is not None}
+
+
 def serialize_rpc(resp: dict[str, Any]) -> str:
     """Compact wire serializer used by BOTH serve_stdio() and ci_gates.py."""
     return json.dumps(resp, separators=(",", ":"))
@@ -182,7 +187,7 @@ def handle_rpc(msg: Any) -> dict[str, Any] | None:
                 return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": f"unknown tool: {name}"}}
             return {
                 "jsonrpc": "2.0", "id": mid,
-                "result": {"content": [{"type": "text", "text": json.dumps(out, separators=(",", ":"))}], "isError": not out.get("ok", True)},
+                "result": {"content": [{"type": "text", "text": json.dumps(_sparse_envelope(out), separators=(",", ":"))}], "isError": not out.get("ok", True)},
             }
         except Exception as exc:
             return {

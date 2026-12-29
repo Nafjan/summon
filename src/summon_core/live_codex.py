@@ -375,9 +375,11 @@ def run_codex_app_server_turn(
 
         interrupt_deadline: float | None = None
         early_notifs: list[tuple[str, dict[str, Any]]] = []
+        last_dlg_ts = 0.0
+        last_dlg_len = 0
 
         def _handle_notif(method: str, params: dict[str, Any]) -> None:
-            nonlocal turn_done, ok, error_kind, err_msg, turn_served_model, effort_served, usage, anon_seq, last_db_ts, retained_bytes
+            nonlocal turn_done, ok, error_kind, err_msg, turn_served_model, effort_served, usage, anon_seq, last_db_ts, retained_bytes, last_dlg_ts, last_dlg_len
             if not active_turn_id:
                 return
             if method == "turn/started":
@@ -434,6 +436,16 @@ def run_codex_app_server_turn(
                         keep = txt_val[-MAX_RETAINED_BYTES:]
                         item_completed[iid] = keep
                         retained_bytes += len(keep.encode("utf-8", errors="replace"))
+                    now_dlg = time.monotonic()
+                    if (now_dlg - last_dlg_ts) >= 5.0 or last_dlg_len == 0:
+                        joined_msg = "\n".join(
+                            (item_completed[i] if i in item_completed else "".join(item_deltas.get(i, [])))
+                            for i in item_order
+                        ).strip()
+                        if joined_msg:
+                            last_dlg_ts = now_dlg
+                            last_dlg_len = len(joined_msg)
+                            store.upsert_attempt_dialogue(task_id, attempt_id, joined_msg)
                 elif itype != "reasoning":
                     tracker.mark_tool_end(tool_id=iid or None, name=itype or None)
                     store.update_attempt_live(attempt_id, phase="tool" if tracker.open_tools else "thinking",
@@ -670,7 +682,10 @@ def run_codex_app_server_turn(
         error_kind = error_kind or "cleanup_unverified"
         err_msg = err_msg or "process tree termination unverified; leases pinned indeterminate"
     joined = [item_completed[i] if i in item_completed else "".join(item_deltas.get(i, [])) for i in item_order]
-    full_text = "\n".join(s for s in joined if s).strip() or err_msg or "\n".join(list(stderr_buf)[-5:])
+    assistant_prose = "\n".join(s for s in joined if s).strip()
+    if assistant_prose:
+        store.upsert_attempt_dialogue(task_id, attempt_id, assistant_prose)
+    full_text = assistant_prose or err_msg or "\n".join(list(stderr_buf)[-5:])
     exit_code = 0 if ok else 1
     final_model = turn_served_model or thread_default_model
     final_proof = "reported" if turn_served_model else ("inferred" if thread_default_model else "absent")

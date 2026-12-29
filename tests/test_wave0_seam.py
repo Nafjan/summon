@@ -17,7 +17,7 @@ def test_wave0_schema_rev4_and_stubs(tmp_path: Path, monkeypatch: pytest.MonkeyP
     monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
     if hasattr(proc_linux, "_cached"):
         monkeypatch.setattr(proc_linux, "_cached", None)
-    assert SCHEMA_REV == 4
+    assert SCHEMA_REV >= 4
     assert proc_linux.probe() is False
     assert proc_linux.unit_dead("summon-test.scope") is False
     assert proc_linux.stop_scope("summon-test.scope") is False
@@ -35,7 +35,7 @@ def test_wave0_schema_rev4_and_stubs(tmp_path: Path, monkeypatch: pytest.MonkeyP
     c.close()
 
     with Store(db) as st:
-        assert int(st.query_one("PRAGMA user_version")[0]) == 4
+        assert int(st.query_one("PRAGMA user_version")[0]) == SCHEMA_REV
         cols = {r[1] for r in st.query("PRAGMA table_info(attempt)")}
         assert {"scope_unit", "launch_state", "cli_version", "error_sig"} <= cols
 

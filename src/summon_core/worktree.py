@@ -61,6 +61,30 @@ def changed_files(cwd: Path, base_sha: str) -> list[str]:
     return sorted(p for p in out.split("\0") if p)
 
 
+def diff_stat(cwd: Path, base_sha: str, head_sha: str) -> dict[str, Any] | None:
+    """Compact git diff --numstat summary between two commits."""
+    proc = _git(["diff", "--numstat", base_sha, head_sha], cwd, check=False)
+    if proc.returncode != 0:
+        return None
+    ins = 0
+    dels = 0
+    paths: list[str] = []
+    for ln in proc.stdout.splitlines():
+        parts = ln.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        add_s, del_s, path = parts
+        if add_s.isdigit():
+            ins += int(add_s)
+        if del_s.isdigit():
+            dels += int(del_s)
+        if path:
+            paths.append(path)
+    if not paths:
+        return None
+    return {"files": len(paths), "ins": ins, "del": dels, "paths": paths[:8]}
+
+
 def _short_id(label: str) -> str:
     digest = hashlib.sha256(f"{label}:{uuid.uuid4().hex[:8]}".encode("utf-8")).hexdigest()[:8]
     safe = "".join(ch for ch in label if ch.isalnum() or ch in "-_")[:12] or "lane"

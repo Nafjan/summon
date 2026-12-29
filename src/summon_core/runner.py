@@ -22,6 +22,7 @@ from summon_core.capacity import (
     add_cooldown, check_and_trip_infra_breaker, normalize_error_sig,
     persist_observed_account_state, probe_cli_version_cached,
 )
+from summon_core.digest import extract_failure_excerpt
 from summon_core.lease import FAR_FUTURE_MS, acquire_lease, release_leases
 from summon_core.live_codex import run_codex_app_server_turn
 from summon_core.liveness import LivenessTracker
@@ -579,6 +580,10 @@ def run_attempt(
     control_acked = False
     stdin_eof_sent = False
     last_db_ts = 0.0
+    live_text_parts: list[str] = []
+    live_text_len = 0
+    last_dlg_ts = 0.0
+    last_dlg_flushed_len = 0
     observed_rates: list[Any] = []
     observed_cred_exp: int | None = None
     check_first_model = exact_model or verify_model_on_first_event
@@ -675,6 +680,7 @@ def run_attempt(
         def _process_events(limit: int = 64) -> None:
             nonlocal live_session_id, session_locked, first_model_seen, seen_result, control_acked
             nonlocal immediate_abort, abort_summary, observed_cred_exp, last_db_ts
+            nonlocal live_text_len, last_dlg_ts, last_dlg_flushed_len
             for _ in range(limit):
                 try:
                     ln = line_q.get_nowait()
@@ -726,9 +732,21 @@ def run_attempt(
                     seen_result = True
                     store.update_attempt_live(int(attempt_id), phase="finishing", tool=None, last_event_at=now_ms(), served=ev.model or first_model_seen)
                     last_db_ts = now_t
+                elif ev.kind == "text" and ev.text:
+                    if live_text_len < 16000:
+                        chunk_t = ev.text[: 16000 - live_text_len]
+                        live_text_parts.append(chunk_t)
+                        live_text_len += len(chunk_t)
+                    if (now_t - last_dlg_ts) >= 5.0 and (live_text_len - last_dlg_flushed_len) >= 200:
+                        last_dlg_ts = now_t
+                        last_dlg_flushed_len = live_text_len
+                        store.upsert_attempt_dialogue(task_id, int(attempt_id), "".join(live_text_parts))
+                    if (now_t - last_db_ts) >= 1.0:
+                        last_db_ts = now_t
+                        store.update_attempt_live(int(attempt_id), phase="thinking", last_event_at=now_ms())
                 elif (now_t - last_db_ts) >= 1.0 and ev.kind != "other":
                     last_db_ts = now_t
-                    store.update_attempt_live(int(attempt_id), phase="thinking" if ev.kind == "text" else None, last_event_at=now_ms())
+                    store.update_attempt_live(int(attempt_id), phase=None, last_event_at=now_ms())
 
         while cp is not None and cp.proc.poll() is None:
             _flush_acks()
@@ -903,6 +921,9 @@ def run_attempt(
     stderr_txt = err_chunks.getvalue().decode("utf-8", errors="replace")
     try:
         parsed = adapter.parse_output(stdout_txt, stderr_txt, exit_code)
+        dlg_text = (parsed.text or "").strip() or "".join(live_text_parts).strip()
+        if dlg_text:
+            store.upsert_attempt_dialogue(task_id, int(attempt_id), dlg_text)
         if parsed.session_id and not live_session_id:
             live_session_id = parsed.session_id
         if cp_spawned and not tree_stopped:
@@ -962,7 +983,7 @@ def run_attempt(
             spawned=cp_spawned, cleanup_verified=cleanup_verified,
             contained=(tree_contained if cp_spawned else False), uncontained_fallback=uncontained_fallback,
         )
-        return {
+        out_res = {
             "ok": parsed.ok, "attempt_id": attempt_id, "exit_code": exit_code,
             "error_kind": parsed.error_kind, "summary": parsed.summary, "full_text": parsed.text,
             "served_model": parsed.served_model, "served_vendor": parsed.served_vendor,
@@ -971,6 +992,11 @@ def run_attempt(
             "steer_mode": steer_mode, "spawned": cp_spawned, "cleanup_verified": cleanup_verified,
             "contained": (tree_contained if cp_spawned else False), "uncontained_fallback": uncontained_fallback,
         }
+        if not parsed.ok:
+            ex = extract_failure_excerpt((stderr_txt + "\n" + stdout_txt).strip())
+            if ex:
+                out_res["failure_excerpt"] = ex
+        return out_res
     except Exception as exc:
         parse_err = f"parse_failed: {str(exc)[:180]}"
         ar_chk = store.query_one("SELECT ended FROM attempt WHERE id = ?", (int(attempt_id),))

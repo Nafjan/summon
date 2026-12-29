@@ -13,6 +13,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from summon_core.digest import clean_dialogue_text
+
 TASK_STATES = (
     "queued", "running", "held", "failed",
     "unverified", "ready", "done", "cancelled", "unknown",
@@ -21,7 +23,7 @@ MAX_NOTE_CHARS = 2000
 MAX_CHECKPOINT_BYTES = 8000
 MAX_MESSAGE_CHARS = 500
 WAL_RESET_SAFE_VERSION = (3, 51, 3)
-SCHEMA_REV = 4
+SCHEMA_REV = 5
 
 _CLAIM_STATUS_VIEW_SQL = """CREATE VIEW IF NOT EXISTS claim_status AS
   SELECT c.id, c.receipt, c.sentence, c.scope_json, c.evidence_ref, c.evidence_sha256,
@@ -215,6 +217,17 @@ CREATE TABLE IF NOT EXISTS control(
 CREATE INDEX IF NOT EXISTS idx_control_pending ON control(task, id) WHERE status = 'pending';
 
 CREATE INDEX IF NOT EXISTS idx_event_task ON event(task, seq);
+
+CREATE TABLE IF NOT EXISTS dialogue(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task INTEGER NOT NULL REFERENCES task(id),
+  attempt INTEGER REFERENCES attempt(id),
+  role TEXT NOT NULL,
+  text TEXT NOT NULL,
+  at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_dialogue_task ON dialogue(task, id);
 
 CREATE TRIGGER IF NOT EXISTS trg_event_no_update BEFORE UPDATE ON event
   BEGIN SELECT RAISE(ABORT, 'event table is append-only'); END;
@@ -922,6 +935,64 @@ class Store:
             suffix = f"\n...(truncated; full record in store task={task_id})".encode("utf-8")
             text = encoded[: MAX_CHECKPOINT_BYTES - len(suffix)].decode("utf-8", errors="ignore") + suffix.decode("utf-8")
         return text
+
+    def append_dialogue(
+        self, task_id: int, role: str, text: str, *,
+        attempt_id: int | None = None, conn: sqlite3.Connection | None = None,
+    ) -> int | None:
+        if role not in ("user", "operator", "assistant"):
+            raise ValueError(f"invalid dialogue role: {role!r}")
+        cleaned = clean_dialogue_text(text)
+        if not cleaned:
+            return None
+
+        def _do(c: sqlite3.Connection) -> int:
+            cur = c.execute(
+                "INSERT INTO dialogue(task, attempt, role, text, at) VALUES (?, ?, ?, ?, ?)",
+                (int(task_id), int(attempt_id) if attempt_id is not None else None, role, cleaned, now_ms()),
+            )
+            return int(cur.lastrowid)
+
+        if conn is not None:
+            return _do(conn)
+        with self.tx() as c:
+            return _do(c)
+
+    def upsert_attempt_dialogue(
+        self, task_id: int, attempt_id: int, text: str, *, role: str = "assistant",
+    ) -> None:
+        if role not in ("user", "operator", "assistant"):
+            raise ValueError(f"invalid dialogue role: {role!r}")
+        cleaned = clean_dialogue_text(text)
+        if not cleaned:
+            return
+        ts = now_ms()
+        with self.tx() as conn:
+            row = conn.execute(
+                "SELECT id FROM dialogue WHERE task = ? AND attempt = ? AND role = ? ORDER BY id DESC LIMIT 1",
+                (int(task_id), int(attempt_id), role),
+            ).fetchone()
+            if row is not None:
+                conn.execute("UPDATE dialogue SET text = ?, at = ? WHERE id = ?", (cleaned, ts, int(row["id"])))
+            else:
+                conn.execute(
+                    "INSERT INTO dialogue(task, attempt, role, text, at) VALUES (?, ?, ?, ?, ?)",
+                    (int(task_id), int(attempt_id), role, cleaned, ts),
+                )
+
+    def list_dialogue(self, task_id: int, *, limit: int = 100) -> list[dict[str, Any]]:
+        has_tbl = self.query_one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dialogue'")
+        if has_tbl is None:
+            return []
+        rows = self.query(
+            "SELECT id, attempt, role, text, at FROM dialogue WHERE task = ? ORDER BY id ASC LIMIT ?",
+            (int(task_id), max(1, int(limit))),
+        )
+        return [
+            {"id": int(r["id"]), "attempt": r["attempt"], "role": str(r["role"]),
+             "text": str(r["text"]), "at": int(r["at"])}
+            for r in rows
+        ]
 
     def export_events_jsonl(self, out_path: Path) -> int:
         rows = self.query("SELECT seq, at, task, kind, data_json FROM event ORDER BY seq")

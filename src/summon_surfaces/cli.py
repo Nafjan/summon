@@ -65,9 +65,13 @@ def _read_prompt(prompt: str | None, prompt_file: str | None, use_stdin: bool) -
     return prompt or ""
 
 
-def _emit(payload: dict[str, Any], as_json: bool, *, full: bool = False) -> int:
+def _emit(payload: dict[str, Any], as_json: bool, *, full: bool = False, brief: bool = False) -> int:
     if as_json:
-        print(json.dumps(payload))
+        if brief:
+            compact_p = {k: v for k, v in payload.items() if v is not None}
+            print(json.dumps(compact_p, separators=(",", ":")))
+        else:
+            print(json.dumps(payload))
     elif full and payload.get("checkpoint"):
         print(payload["checkpoint"])
     elif full and payload.get("output"):
@@ -188,6 +192,8 @@ def build_parser() -> argparse.ArgumentParser:
     pst.add_argument("--watch", type=int)
     pst.add_argument("--full", action="store_true")
     pst.add_argument("--serve-ro", action="store_true")
+    pst.add_argument("--conversations", action="store_true")
+    pst.add_argument("--brief", action="store_true")
     pst.add_argument("--bind", default="127.0.0.1:8787")
     pst.add_argument("--cwd", default=".")
     pst.add_argument("--json", action="store_true")
@@ -336,17 +342,22 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "status" and args.serve_ro:
         host, _, port_s = args.bind.rpartition(":")
-        serve_readonly(default_state_root(Path(args.cwd)), host or "127.0.0.1", int(port_s or 8787))
+        serve_readonly(
+            default_state_root(Path(args.cwd)), host or "127.0.0.1", int(port_s or 8787),
+            show_conversations=bool(args.conversations),
+        )
         return 0
 
     payload = vars(args).copy()
     cmd = payload.pop("cmd")
     as_json = bool(payload.pop("json", False))
+    brief = bool(payload.pop("brief", False))
+    payload.pop("conversations", None)
     full = bool(payload.get("full", False))
     if cmd in ("run", "task"):
         payload["prompt"] = _read_prompt(payload.get("prompt"), payload.pop("prompt_file", None), bool(payload.pop("stdin", False)))
     res = dispatch_verb(cmd, payload)
-    return _emit(res, as_json, full=full)
+    return _emit(res, as_json, full=full, brief=brief)
 
 
 if __name__ == "__main__":

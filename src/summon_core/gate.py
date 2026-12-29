@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from summon_core.digest import extract_failure_excerpt
 from summon_core.lease import FAR_FUTURE_MS
 from summon_core.proc import (
     ContainmentUnavailableError, birth_token_pid, close_job, containment_available,
@@ -110,7 +111,7 @@ def run_check(
             conn=conn,
         )
     passed = (rc != 0) if expect_nonzero else (rc == 0)
-    return {
+    out: dict[str, Any] = {
         "receipt_id": rid,
         "stage": stage,
         "sha": actual_sha,
@@ -119,6 +120,11 @@ def run_check(
         "log_sha256": log_sha,
         "log_path": str(log_path),
     }
+    if not passed:
+        ex = extract_failure_excerpt(output)
+        if ex:
+            out["failure_excerpt"] = ex
+    return out
 
 
 def verify_independence(
