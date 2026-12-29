@@ -115,6 +115,16 @@ def run_gates() -> tuple[bool, list[str], dict[str, int]]:
                 errors.append(f"status_ro.py defines mutating handler {node.name}")
         if "read_only=True" not in src_ro:
             errors.append("status_ro.py must open store with read_only=True")
+        if "logs/" in src_ro or "open(" in src_ro or "/logs" in src_ro:
+            errors.append("status_ro.py must never serve or open log files")
+
+    # Only proc.py may import OS containment backends proc_linux / proc_darwin
+    for py in (ROOT / "src" / "summon_core").rglob("*.py"):
+        if py.name == "proc.py":
+            continue
+        for mod in _imports_in_file(py):
+            if mod.startswith(("summon_core.proc_linux", "summon_core.proc_darwin")):
+                errors.append(f"boundary violation: {py.relative_to(ROOT)} imports {mod} (use proc.py facade)")
 
     # Context-window footprint gates
     skill_md = ROOT / "skills" / "summon" / "SKILL.md"
@@ -164,6 +174,8 @@ def run_gates() -> tuple[bool, list[str], dict[str, int]]:
     sub_actions = [a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict)]
     cli_cmds = set(sub_actions[0].choices.keys()) if sub_actions else set()
     expected_cmds = set(schema["core_verbs"]) | set(schema["outer_commands"])
+    if len(schema["outer_commands"]) != 4:
+        errors.append(f"outer_commands ratchet violated: {len(schema['outer_commands'])} != 4")
     if cli_cmds != expected_cmds:
         errors.append(f"CLI mismatch: got {sorted(cli_cmds)} vs expected {sorted(expected_cmds)}")
 

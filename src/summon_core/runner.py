@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import queue
@@ -32,7 +33,7 @@ def reconcile_running_attempts(store: Store) -> list[int]:
     marked: list[int] = []
     rows = store.query(
         """SELECT a.id, a.task, a.account, a.asked, a.effort_asked, a.resume_ref,
-                  a.pid, a.birth, a.supervisor, t.spec_json, t.session_json
+                  a.pid, a.birth, a.supervisor, a.scope_unit, a.launch_state, t.spec_json, t.session_json
            FROM attempt a JOIN task t ON t.id = a.task WHERE a.ended IS NULL"""
     )
     dead_rows = []
@@ -45,14 +46,14 @@ def reconcile_running_attempts(store: Store) -> list[int]:
             except Exception:
                 pass
         if not r["pid"]:
-            tree_dead = True
+            tree_dead = (r["launch_state"] != "spawning") and (not r["scope_unit"])
         elif not r["birth"]:
             tree_dead = False
         elif is_process_alive(r["pid"], r["birth"]):
             # Supervisor is dead -> kill surviving orphaned child tree before marking uncertain
             tree_dead = bool(kill_pid_tree(r["pid"], r["birth"]))
         else:
-            tree_dead = bool(verify_descendants_dead(r["pid"], r["birth"]))
+            tree_dead = bool(verify_descendants_dead(r["pid"], r["birth"], scope_unit=r["scope_unit"]))
         dead_rows.append((r, tree_dead))
 
     if not dead_rows:
@@ -361,9 +362,14 @@ def run_attempt(
     try:
         log_fh = log_path.open("wb")
         use_stdin = cmd.stdin_text is not None or cmd.keep_stdin_open
-        cp = spawn_contained(cmd.argv, cwd=str(cwd), env=env, stdin_pipe=use_stdin, memory_limit_mb=memory_limit_mb)
+        root_tag = hashlib.sha256(str(store.path).encode("utf-8")).hexdigest()[:8]
+        unit_hint = f"summon-{root_tag}-a{int(attempt_id)}-{os.urandom(4).hex()}.scope"
         with store.tx() as conn:
-            conn.execute("UPDATE attempt SET pid = ?, birth = ? WHERE id = ?", (cp.pid, cp.birth, attempt_id))
+            conn.execute("UPDATE attempt SET launch_state = 'spawning', scope_unit = ? WHERE id = ?", (unit_hint, attempt_id))
+        cp = spawn_contained(cmd.argv, cwd=str(cwd), env=env, stdin_pipe=use_stdin, memory_limit_mb=memory_limit_mb, unit_hint=unit_hint)
+        with store.tx() as conn:
+            conn.execute("UPDATE attempt SET pid = ?, birth = ?, scope_unit = ?, launch_state = 'running' WHERE id = ?",
+                         (cp.pid, cp.birth, cp.scope_unit, attempt_id))
 
         tracker = LivenessTracker(
             startup_timeout_s=min(120.0, wall_timeout_s),

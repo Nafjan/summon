@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import queue
 import threading
 import time
@@ -175,9 +177,14 @@ def run_codex_app_server_turn(
         return None
 
     try:
-        cp = spawn_contained(cmd.argv, cwd=str(cwd), env=env, stdin_pipe=True, memory_limit_mb=memory_limit_mb)
+        root_tag = hashlib.sha256(str(store.path).encode("utf-8")).hexdigest()[:8]
+        unit_hint = f"summon-{root_tag}-a{int(attempt_id)}-{os.urandom(4).hex()}.scope"
         with store.tx() as conn:
-            conn.execute("UPDATE attempt SET pid = ?, birth = ? WHERE id = ?", (cp.pid, cp.birth, attempt_id))
+            conn.execute("UPDATE attempt SET launch_state = 'spawning', scope_unit = ? WHERE id = ?", (unit_hint, attempt_id))
+        cp = spawn_contained(cmd.argv, cwd=str(cwd), env=env, stdin_pipe=True, memory_limit_mb=memory_limit_mb, unit_hint=unit_hint)
+        with store.tx() as conn:
+            conn.execute("UPDATE attempt SET pid = ?, birth = ?, scope_unit = ?, launch_state = 'running' WHERE id = ?",
+                         (cp.pid, cp.birth, cp.scope_unit, attempt_id))
 
         threading.Thread(target=_read_stdout, daemon=True).start()
         threading.Thread(target=_read_stderr, daemon=True).start()

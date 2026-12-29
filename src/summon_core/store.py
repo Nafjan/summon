@@ -21,7 +21,7 @@ MAX_NOTE_CHARS = 2000
 MAX_CHECKPOINT_BYTES = 8000
 MAX_MESSAGE_CHARS = 500
 WAL_RESET_SAFE_VERSION = (3, 51, 3)
-SCHEMA_REV = 3
+SCHEMA_REV = 4
 
 _CLAIM_STATUS_VIEW_SQL = """CREATE VIEW IF NOT EXISTS claim_status AS
   SELECT c.id, c.receipt, c.sentence, c.scope_json, c.evidence_ref, c.evidence_sha256,
@@ -118,7 +118,11 @@ CREATE TABLE IF NOT EXISTS attempt(
   effort_asked TEXT,
   effort_served TEXT,
   ruling_rev INTEGER NOT NULL DEFAULT 0,
-  after_stop TEXT
+  after_stop TEXT,
+  scope_unit TEXT,
+  launch_state TEXT NOT NULL DEFAULT 'running',
+  cli_version TEXT,
+  error_sig TEXT
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_attempt_live ON attempt(task) WHERE ended IS NULL;
@@ -446,6 +450,10 @@ class Store:
                 ("attempt", "effort_served", "ALTER TABLE attempt ADD COLUMN effort_served TEXT"),
                 ("attempt", "ruling_rev", "ALTER TABLE attempt ADD COLUMN ruling_rev INTEGER NOT NULL DEFAULT 0"),
                 ("attempt", "after_stop", "ALTER TABLE attempt ADD COLUMN after_stop TEXT"),
+                ("attempt", "scope_unit", "ALTER TABLE attempt ADD COLUMN scope_unit TEXT"),
+                ("attempt", "launch_state", "ALTER TABLE attempt ADD COLUMN launch_state TEXT NOT NULL DEFAULT 'running'"),
+                ("attempt", "cli_version", "ALTER TABLE attempt ADD COLUMN cli_version TEXT"),
+                ("attempt", "error_sig", "ALTER TABLE attempt ADD COLUMN error_sig TEXT"),
                 ("task", "priority", "ALTER TABLE task ADD COLUMN priority INTEGER NOT NULL DEFAULT 0"),
                 ("task", "due", "ALTER TABLE task ADD COLUMN due INTEGER"),
                 ("task", "head", "ALTER TABLE task ADD COLUMN head TEXT"),

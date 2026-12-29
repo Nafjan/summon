@@ -38,7 +38,8 @@ def acquire_lease(
         ts = now_ms()
         row = c.execute(
             """SELECT l.holder, l.fence, l.expires, l.indeterminate,
-                      a.pid, a.birth, a.supervisor, a.ended, t.state AS task_state, t.spec_json
+                      a.pid, a.birth, a.supervisor, a.ended, a.scope_unit, a.launch_state,
+                      t.state AS task_state, t.spec_json
                FROM lease l
                LEFT JOIN attempt a ON a.id = l.holder
                LEFT JOIN task t ON t.id = a.task
@@ -55,8 +56,9 @@ def acquire_lease(
                     return None
             if is_process_alive(row["pid"], row["birth"]):
                 return None
-            if (row["ended"] is None or row["task_state"] == "unknown") and row["pid"] and not verify_descendants_dead(row["pid"], row["birth"]):
-                return None
+            if (row["ended"] is None or row["task_state"] == "unknown") and (row["launch_state"] == "spawning" or row["pid"] or row["scope_unit"]):
+                if not row["pid"] or not verify_descendants_dead(row["pid"], row["birth"], scope_unit=row["scope_unit"]):
+                    return None
         fence = store.next_fence("lease.acquire", {"resource": resource, "attempt": attempt_id}, conn=c)
         c.execute(
             """INSERT INTO lease(resource, holder, fence, expires, indeterminate)
@@ -108,7 +110,7 @@ def reconcile_expired_leases(store: Store) -> dict[str, list[int]]:
     with store.tx() as conn:
         rows = conn.execute(
             """SELECT DISTINCT l.resource, l.holder, a.task, a.pid, a.birth, a.supervisor,
-                      a.ended, t.state AS task_state, t.spec_json
+                      a.ended, a.scope_unit, a.launch_state, t.state AS task_state, t.spec_json
                FROM lease l
                JOIN attempt a ON a.id = l.holder
                JOIN task t ON t.id = a.task
@@ -123,7 +125,12 @@ def reconcile_expired_leases(store: Store) -> dict[str, list[int]]:
             if r["ended"] is not None:
                 if _supervisor_alive(r["supervisor"]):
                     continue
-                if r["task_state"] == "unknown" and (spec.get("side_effects") or (r["pid"] and not verify_descendants_dead(r["pid"], r["birth"]))):
+                unverified_tree = r["task_state"] == "unknown" and (
+                    spec.get("side_effects")
+                    or (r["launch_state"] == "spawning" and not r["pid"])
+                    or ((r["pid"] or r["scope_unit"]) and not verify_descendants_dead(r["pid"], r["birth"], scope_unit=r["scope_unit"]))
+                )
+                if unverified_tree:
                     conn.execute(
                         "UPDATE lease SET indeterminate = 1, expires = ? WHERE holder = ?",
                         (FAR_FUTURE_MS, r["holder"]),
@@ -141,7 +148,10 @@ def reconcile_expired_leases(store: Store) -> dict[str, list[int]]:
             sup_alive = _supervisor_alive(r["supervisor"])
             if sup_alive or is_process_alive(r["pid"], r["birth"]):
                 continue
-            tree_dead = (not r["pid"]) or verify_descendants_dead(r["pid"], r["birth"])
+            if not r["pid"]:
+                tree_dead = (r["launch_state"] != "spawning") and (not r["scope_unit"])
+            else:
+                tree_dead = verify_descendants_dead(r["pid"], r["birth"], scope_unit=r["scope_unit"])
             if spec.get("side_effects") or not tree_dead:
                 conn.execute(
                     "UPDATE lease SET indeterminate = 1, expires = ? WHERE holder = ?",

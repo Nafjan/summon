@@ -186,6 +186,7 @@ class ContainedProcess:
     contained: bool = False
     hard_cap: bool = False
     birth: str | None = None
+    scope_unit: str | None = None
 
     @property
     def pid(self) -> int:
@@ -200,6 +201,7 @@ def spawn_contained(
     stdin_pipe: bool = True,
     memory_limit_mb: int | None = None,
     require_containment: bool = False,
+    unit_hint: str | None = None,
 ) -> ContainedProcess:
     """Spawn a child tree inside a kill-on-close Job Object (Win) or session (POSIX)."""
     check_cmd_shim_safety(argv)
@@ -270,8 +272,22 @@ def spawn_contained(
                     pass
             raise
 
+    scope_unit: str | None = None
+    spawn_argv = argv
+    contained = not _NT
+    if sys.platform == "linux":
+        from summon_core import proc_linux
+
+        if proc_linux.probe():
+            raw_unit = unit_hint or f"summon-{os.urandom(6).hex()}.scope"
+            scope_unit = raw_unit if raw_unit.endswith(".scope") else f"{raw_unit}.scope"
+            spawn_argv = proc_linux.wrap(argv, scope_unit)
+            contained = True
+        else:
+            contained = False
+
     proc = subprocess.Popen(
-        argv,
+        spawn_argv,
         cwd=cwd,
         env=clean_env,
         stdin=stdin_arg,
@@ -281,12 +297,22 @@ def spawn_contained(
     )
     return ContainedProcess(
         proc=proc, job_handle=None, pgid=proc.pid if not _NT else None,
-        contained=not _NT, hard_cap=False, birth=process_birth_token(proc.pid),
+        contained=contained, hard_cap=False, birth=process_birth_token(proc.pid),
+        scope_unit=scope_unit,
     )
 
 
 def stop_tree(cp: ContainedProcess, *, grace_s: float = 2.0) -> bool:
     """Terminate entire process tree whether or not the leader already exited."""
+    if sys.platform == "linux" and cp.scope_unit:
+        from summon_core import proc_linux
+
+        stopped = proc_linux.stop_scope(cp.scope_unit, grace_s)
+        try:
+            cp.proc.wait(timeout=max(0.5, grace_s))
+        except subprocess.TimeoutExpired:
+            pass
+        return stopped
     if _NT:
         if cp.job_handle:
             handle = cp.job_handle
@@ -443,8 +469,14 @@ def kill_pid_tree(pid: int | None, birth: str | None, *, grace_s: float = 1.5) -
     return True
 
 
-def verify_descendants_dead(pid: int | None, birth: str | None, *, grace_s: float = 1.0) -> bool:
+def verify_descendants_dead(
+    pid: int | None, birth: str | None, *, scope_unit: str | None = None, grace_s: float = 1.0,
+) -> bool:
     """Confirm no descendants survive after a leader process has already exited."""
+    if sys.platform == "linux" and scope_unit:
+        from summon_core import proc_linux
+
+        return bool(proc_linux.unit_dead(scope_unit))
     if not pid or pid <= 0:
         return True
     if not birth:

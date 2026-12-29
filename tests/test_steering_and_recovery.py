@@ -1024,7 +1024,7 @@ def test_r5_closure_last_seven_astra_items(tmp_path: Path, monkeypatch: pytest.M
         acquire_lease(st, "session:win", aid_w)
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr("summon_core.lease.is_process_alive", lambda pid, birth=None: False)
-            mp.setattr("summon_core.lease.verify_descendants_dead", lambda pid, birth=None: False)
+            mp.setattr("summon_core.lease.verify_descendants_dead", lambda pid, birth=None, **kw: False)
             st._conn.execute("UPDATE lease SET expires = 0 WHERE resource = 'wt:win'")
             t_w2 = st.add_task({"prompt": "go", "cwd": str(tmp_path), "cli": "claude"})
             aid_w2 = int(st._conn.execute("INSERT INTO attempt(task, account, started) VALUES (?, 'a1', ?)", (t_w2, now_ms())).lastrowid)
@@ -1045,7 +1045,7 @@ def test_r5_closure_last_seven_astra_items(tmp_path: Path, monkeypatch: pytest.M
         st.set_task_state(t_win2, "running")
         acquire_lease(st, "wt:win2", aid_w3)
         monkeypatch.setattr("summon_core.runner.is_process_alive", lambda pid, birth=None: False)
-        monkeypatch.setattr("summon_core.runner.verify_descendants_dead", lambda pid, birth=None: False)
+        monkeypatch.setattr("summon_core.runner.verify_descendants_dead", lambda pid, birth=None, **kw: False)
         assert t_win2 in reconcile_running_attempts(st)
         lw = st.query_one("SELECT indeterminate FROM lease WHERE holder = ?", (aid_w3,))
         assert lw is not None and int(lw["indeterminate"]) == 1
