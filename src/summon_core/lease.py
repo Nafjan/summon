@@ -54,6 +54,8 @@ def acquire_lease(
                WHERE l.resource = ?""",
             (resource,),
         ).fetchone()
+        if row is not None and int(row["indeterminate"]) == 1:
+            return None
         if row is not None and int(row["holder"]) != int(attempt_id):
             if int(row["indeterminate"]) == 1 or int(row["expires"]) > ts:
                 return None

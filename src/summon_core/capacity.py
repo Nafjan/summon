@@ -121,10 +121,15 @@ def sync_accounts_from_registry(store: Store, registry_path: Path | None = None)
                         continue
                     cli = str(info["cli"])
                     profile = str(info.get("home") or f"default:{cli}")
-                    # Read, timestamp-merge, and upsert atomically inside one BEGIN IMMEDIATE tx
-                    with store.tx() as conn:
-                        prev = conn.execute("SELECT auth, auth_expires_ms, quota_json FROM account WHERE alias = ?", (alias,)).fetchone()
-                        prev_q = json.loads(prev["quota_json"]) if (prev and prev["quota_json"]) else []
+                    new_slots = max(1, int(info.get("slots") or 2))
+                    new_policy_json = json.dumps(info.get("policy") or {})
+                    # Read-only pre-check skips write tx & duplicate account.upsert event when unchanged
+                    ro_prev = store.query_one(
+                        "SELECT cli, profile, slots, auth, auth_expires_ms, quota_json, policy_json FROM account WHERE alias = ?",
+                        (alias,),
+                    )
+                    def _merge_acct(prev_row: Any) -> tuple[str, int | None, str]:
+                        prev_q = json.loads(prev_row["quota_json"]) if (prev_row and prev_row["quota_json"]) else []
                         merged_q: dict[str, dict[str, Any]] = {}
                         for src_list in (prev_q, info.get("quota") or []):
                             for w in src_list:
@@ -135,10 +140,30 @@ def sync_accounts_from_registry(store: Store, registry_path: Path | None = None)
                                 if old_w is None or int(w.get("observed_at_ms") or 0) >= int(old_w.get("observed_at_ms") or 0):
                                     merged_q[k] = w
                         reg_auth = str(info.get("auth_status") or "")
-                        auth_val = reg_auth if reg_auth not in ("", "unknown") else (prev["auth"] if prev else "unknown")
+                        av = reg_auth if reg_auth not in ("", "unknown") else (prev_row["auth"] if prev_row else "unknown")
                         reg_exp = info.get("auth_expires_ms")
-                        prev_exp = prev["auth_expires_ms"] if prev else None
-                        exp_val = max(int(x) for x in (reg_exp, prev_exp) if x is not None) if (reg_exp is not None or prev_exp is not None) else None
+                        prev_exp = prev_row["auth_expires_ms"] if prev_row else None
+                        ev = max(int(x) for x in (reg_exp, prev_exp) if x is not None) if (reg_exp is not None or prev_exp is not None) else None
+                        return av, ev, json.dumps(list(merged_q.values()))
+
+                    ro_auth, ro_exp, ro_qjson = _merge_acct(ro_prev)
+                    if (ro_prev and ro_prev["cli"] == cli and ro_prev["profile"] == profile
+                            and int(ro_prev["slots"]) == new_slots and ro_prev["auth"] == ro_auth
+                            and ro_prev["auth_expires_ms"] == ro_exp
+                            and ro_prev["quota_json"] == ro_qjson and ro_prev["policy_json"] == new_policy_json):
+                        continue
+                    # Read, timestamp-merge, and upsert atomically inside one BEGIN IMMEDIATE tx
+                    with store.tx() as conn:
+                        prev = conn.execute(
+                            "SELECT cli, profile, slots, auth, auth_expires_ms, quota_json, policy_json FROM account WHERE alias = ?",
+                            (alias,),
+                        ).fetchone()
+                        auth_val, exp_val, qjson = _merge_acct(prev)
+                        if (prev and prev["cli"] == cli and prev["profile"] == profile
+                                and int(prev["slots"]) == new_slots and prev["auth"] == auth_val
+                                and prev["auth_expires_ms"] == exp_val
+                                and prev["quota_json"] == qjson and prev["policy_json"] == new_policy_json):
+                            continue
                         conn.execute(
                             """INSERT INTO account(alias, cli, profile, slots, auth, auth_expires_ms, quota_json, policy_json)
                                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -146,8 +171,7 @@ def sync_accounts_from_registry(store: Store, registry_path: Path | None = None)
                                  cli=excluded.cli, profile=excluded.profile, slots=excluded.slots,
                                  auth=excluded.auth, auth_expires_ms=excluded.auth_expires_ms,
                                  quota_json=excluded.quota_json, policy_json=excluded.policy_json""",
-                            (alias, cli, profile, max(1, int(info.get("slots") or 2)), auth_val, exp_val,
-                             json.dumps(list(merged_q.values())), json.dumps(info.get("policy") or {})),
+                            (alias, cli, profile, new_slots, auth_val, exp_val, qjson, new_policy_json),
                         )
                         store.append_event("account.upsert", {"alias": alias, "cli": cli}, conn=conn)
                     synced += 1

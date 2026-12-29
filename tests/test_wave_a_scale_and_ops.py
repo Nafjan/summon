@@ -175,3 +175,61 @@ def test_merge_gate_outside_tx_smoke(tmp_path: Path) -> None:
         st._conn.execute("INSERT INTO gate_receipt(attempt, stage, sha, argv_json, exit_code, log_sha256, at, ruling_rev) VALUES (?, 'head_green', ?, '[]', 0, 'ok', ?, 0)", (aid, head, now_ms()))
         res = merge_gate(st, tid, repo, sr, target_branch="main")
         assert res["ok"] is True and st.get_task(tid)["state"] == "done"
+
+
+def test_wave_a2_linux_flags_finalizing_recovery_indeterminate_and_noop_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import summon_core.proc as proc_mod
+    from summon_core.capacity import sync_accounts_from_registry
+    from summon_core.lease import FAR_FUTURE_MS
+    from summon_core.runner import reconcile_running_attempts
+
+    # 1. Simulate Linux where CREATE_NO_WINDOW / STARTUPINFO do not exist while proc._NT=True
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(proc_mod, "_NT", True)
+        mp.delattr(subprocess, "CREATE_NO_WINDOW", raising=False)
+        mp.delattr(subprocess, "STARTUPINFO", raising=False)
+        mp.delattr(subprocess, "DETACHED_PROCESS", raising=False)
+        mp.delattr(subprocess, "CREATE_NEW_PROCESS_GROUP", raising=False)
+        assert proc_mod.run_flags()["creationflags"] == 0x08000000
+        assert "startupinfo" not in proc_mod.run_flags()
+        assert proc_mod.popen_flags(detached=True)["creationflags"] == (0x00000008 | 0x00000200)
+
+    db = tmp_path / "a2.db"
+    reg = tmp_path / "accts.json"
+    reg.write_text(json.dumps({"accounts": {"w1": {"cli": "claude", "home": str(tmp_path / "h1"), "slots": 2}}}), encoding="utf-8")
+
+    with Store(db) as st:
+        # 2. No-op second sync emits zero duplicate account.upsert events
+        assert sync_accounts_from_registry(st, reg) == 1
+        c1 = int(st.query_one("SELECT COUNT(*) AS c FROM event WHERE kind = 'account.upsert'")["c"])
+        assert sync_accounts_from_registry(st, reg) == 0
+        c2 = int(st.query_one("SELECT COUNT(*) AS c FROM event WHERE kind = 'account.upsert'")["c"])
+        assert c1 == c2 == 1
+
+        # 3. Stranded finalizing task (attempt ended, task running, dead supervisor, 2100 lease) recovers cleanly
+        t_fin = st.add_task({"prompt": "commit crash", "write": True})
+        aid_fin = int(st._conn.execute("INSERT INTO attempt(task, account, started, ended, supervisor) VALUES (?, 'w1', 1, 2, 'dead:1')", (t_fin,)).lastrowid)
+        st.set_task_state(t_fin, "running")
+        st._conn.execute("INSERT INTO lease(resource, holder, fence, expires, indeterminate) VALUES ('wt:fin', ?, 1, ?, 0)", (aid_fin, FAR_FUTURE_MS))
+        assert t_fin in reconcile_running_attempts(st)
+        assert st.get_task(t_fin)["state"] == "unknown"
+        assert st.query_one("SELECT resource FROM lease WHERE resource = 'wt:fin'") is None
+
+        # Side-effect stranded finalizing task pins indeterminate=1 lease
+        t_se = st.add_task({"prompt": "deploy crash", "side_effects": True})
+        aid_se = int(st._conn.execute("INSERT INTO attempt(task, account, started, ended, supervisor) VALUES (?, 'w1', 1, 2, 'dead:2')", (t_se,)).lastrowid)
+        st.set_task_state(t_se, "running")
+        st._conn.execute("INSERT INTO lease(resource, holder, fence, expires, indeterminate) VALUES ('wt:se', ?, 1, ?, 0)", (aid_se, FAR_FUTURE_MS))
+        assert t_se in reconcile_running_attempts(st)
+        assert int(st.query_one("SELECT indeterminate FROM lease WHERE resource = 'wt:se'")["indeterminate"]) == 1
+
+        # 4. Same-holder acquire_lease never clears indeterminate=1
+        assert acquire_lease(st, "wt:se", aid_se) is None
+        assert int(st.query_one("SELECT indeterminate FROM lease WHERE resource = 'wt:se'")["indeterminate"]) == 1
+
+    # Re-open up-to-date Store cleanly (zero migration write tx)
+    with Store(db) as st2:
+        assert int(st2.query_one("PRAGMA user_version")[0]) >= 4
+

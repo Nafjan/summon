@@ -403,9 +403,11 @@ class Store:
                     raise ValueError(f"WAL mode requires SQLite >= 3.51.3 (found {self.sqlite_version})")
             else:
                 mode = "WAL" if self.wal_reset_safe else "DELETE"
-            effective = str(cur.execute(f"PRAGMA journal_mode={mode}").fetchone()[0]).upper()
-            if effective != mode:
-                raise RuntimeError(f"failed to enforce journal_mode={mode} (got {effective})")
+            current_mode = str(cur.execute("PRAGMA journal_mode").fetchone()[0]).upper()
+            if current_mode != mode:
+                effective = str(cur.execute(f"PRAGMA journal_mode={mode}").fetchone()[0]).upper()
+                if effective != mode:
+                    raise RuntimeError(f"failed to enforce journal_mode={mode} (got {effective})")
         cur.execute("PRAGMA foreign_keys=ON")
         cur.execute("PRAGMA recursive_triggers=ON")
         cur.execute("PRAGMA synchronous=FULL")
@@ -413,7 +415,13 @@ class Store:
         self._ensure_schema_and_migrate()
 
     def _ensure_schema_and_migrate(self) -> None:
-        """Serialized, versioned schema init/migration (zero DROP VIEW gap on normal opens)."""
+        """Serialized, versioned schema init/migration (zero write tx on steady-state opens)."""
+        uv_pre = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+        has_task_pre = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task'"
+        ).fetchone() is not None
+        if has_task_pre and uv_pre >= SCHEMA_REV:
+            return
         with self.tx() as conn:
             uv = int(conn.execute("PRAGMA user_version").fetchone()[0])
             has_task = conn.execute(

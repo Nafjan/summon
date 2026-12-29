@@ -104,11 +104,11 @@ _BOOTSTRAP_PY = (
 
 
 def _hidden_startupinfo(*, handle_list: list[int] | None = None):
-    if not _NT:
+    if not _NT or not hasattr(subprocess, "STARTUPINFO"):
         return None
     info = subprocess.STARTUPINFO()
-    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    info.wShowWindow = subprocess.SW_HIDE
+    info.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001)
+    info.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
     if handle_list:
         info.lpAttributeList = {"handle_list": handle_list}
     return info
@@ -117,18 +117,25 @@ def _hidden_startupinfo(*, handle_list: list[int] | None = None):
 def popen_flags(*, detached: bool = False, handle_list: list[int] | None = None) -> dict:
     if not _NT:
         return {"start_new_session": True}
-    out: dict = {"startupinfo": _hidden_startupinfo(handle_list=handle_list)}
+    out: dict = {}
+    si = _hidden_startupinfo(handle_list=handle_list)
+    if si is not None:
+        out["startupinfo"] = si
     if detached:
-        out["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        out["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
     else:
-        out["creationflags"] = subprocess.CREATE_NO_WINDOW
+        out["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     return out
 
 
 def run_flags() -> dict:
     if not _NT:
         return {}
-    return {"creationflags": subprocess.CREATE_NO_WINDOW, "startupinfo": _hidden_startupinfo()}
+    out: dict = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    si = _hidden_startupinfo()
+    if si is not None:
+        out["startupinfo"] = si
+    return out
 
 
 def check_cmd_shim_safety(argv: list[str]) -> None:

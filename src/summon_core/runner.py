@@ -59,7 +59,25 @@ def reconcile_running_attempts(store: Store) -> list[int]:
             tree_dead = bool(verify_descendants_dead(r["pid"], r["birth"], scope_unit=r["scope_unit"]))
         dead_rows.append((r, tree_dead))
 
-    if not dead_rows:
+    fin_rows = store.query(
+        """SELECT t.id AS task, a.id, a.account, a.pid, a.birth, a.supervisor, a.scope_unit, a.launch_state, t.spec_json
+           FROM task t
+           JOIN attempt a ON a.id = (SELECT max(id) FROM attempt WHERE task = t.id)
+           WHERE t.state = 'running' AND a.ended IS NOT NULL"""
+    )
+    dead_fin = []
+    for r in fin_rows:
+        sup_alive = False
+        if r["supervisor"]:
+            try:
+                spid = int(str(r["supervisor"]).split(":")[1])
+                sup_alive = is_process_alive(spid, r["supervisor"])
+            except Exception:
+                sup_alive = False
+        if not sup_alive:
+            dead_fin.append(r)
+
+    if not dead_rows and not dead_fin:
         return []
     with store.tx() as conn:
         for r, tree_dead in dead_rows:
@@ -89,6 +107,19 @@ def reconcile_running_attempts(store: Store) -> list[int]:
                 (r["task"],),
             )
             store.append_event("attempt.reconciled_unknown", {"attempt_id": int(r["id"])}, task_id=int(r["task"]), conn=conn)
+            marked.append(int(r["task"]))
+        for r in dead_fin:
+            spec = json.loads(r["spec_json"])
+            if spec.get("side_effects"):
+                conn.execute("UPDATE lease SET indeterminate = 1, expires = ? WHERE holder = ?", (FAR_FUTURE_MS, r["id"]))
+            else:
+                conn.execute("DELETE FROM lease WHERE holder = ? AND indeterminate = 0", (r["id"],))
+            conn.execute(
+                "UPDATE task SET state = 'unknown', reason = 'supervisor crashed during commit/gate finalization' WHERE id = ? AND state = 'running'",
+                (r["task"],),
+            )
+            store.append_event("attempt.reconciled_unknown", {"attempt_id": int(r["id"]), "phase": "finalizing"},
+                               task_id=int(r["task"]), conn=conn)
             marked.append(int(r["task"]))
     return marked
 
