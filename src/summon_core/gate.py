@@ -12,9 +12,10 @@ from typing import Any
 
 from summon_core.lease import FAR_FUTURE_MS
 from summon_core.proc import (
-    birth_token_pid, close_job, containment_available, is_process_alive, kill_pid_tree,
-    linux_birth_is_prior_boot, make_scope_unit_hint, process_birth_token, run_flags,
-    spawn_contained, stop_scope_unit, stop_tree, verify_descendants_dead,
+    ContainmentUnavailableError, birth_token_pid, close_job, containment_available,
+    is_process_alive, kill_pid_tree, linux_birth_is_prior_boot, make_scope_unit_hint,
+    process_birth_token, run_flags, spawn_contained, stop_scope_unit, stop_tree,
+    verify_descendants_dead,
 )
 
 _GIT_GO_GATE_PY = (
@@ -323,6 +324,12 @@ def merge_gate(
     if checked == target_branch and not is_clean(repo_cwd):
         return {"ok": False, "reason": f"target branch {target_branch!r} is checked out with dirty tree"}
 
+    if sys.platform == "linux" and not containment_available():
+        return {
+            "ok": False,
+            "reason": "containment_unavailable: Linux user systemd manager (systemd-run --user --scope) required for Git merge updates",
+        }
+
     # Prospective merge inside clean detached temp worktree
     wt_path, _, _ = create_worktree(repo_cwd, state_root, f"merge-t{task_id}", base_ref=old_target, detached=True)
     try:
@@ -349,17 +356,15 @@ def merge_gate(
             git_argv = ["git", "merge", "--ff-only", new_sha]
         else:
             git_argv = ["git", "update-ref", ref_name, new_sha, old_target]
-        if sys.platform == "linux" and not containment_available():
-            return {
-                "ok": False,
-                "reason": "containment_unavailable: Linux user systemd manager (systemd-run --user --scope) required for Git merge updates",
-            }
         root_tag = hashlib.sha256(str(store.path).encode("utf-8")).hexdigest()[:8]
         git_unit_hint = make_scope_unit_hint(root_tag, int(receipt["attempt"]))
-        git_cp = spawn_contained(
-            [sys.executable, "-c", _GIT_GO_GATE_PY, json.dumps(git_argv)],
-            cwd=str(repo_cwd), stdin_pipe=True, unit_hint=git_unit_hint,
-        )
+        try:
+            git_cp = spawn_contained(
+                [sys.executable, "-c", _GIT_GO_GATE_PY, json.dumps(git_argv)],
+                cwd=str(repo_cwd), stdin_pipe=True, require_containment=True, unit_hint=git_unit_hint,
+            )
+        except ContainmentUnavailableError as exc:
+            return {"ok": False, "reason": str(exc)}
         try:
             with store.tx() as conn:
                 tr = conn.execute("SELECT state, head, ruling_rev FROM task WHERE id = ?", (int(task_id),)).fetchone()

@@ -384,7 +384,12 @@ def execute_task(
             with store.tx() as conn:
                 conn.execute("UPDATE attempt SET ended = ?, error = ?, phase = 'failed' WHERE id = ?", (now_ms(), mism_err, attempt_id))
                 store.expire_attempt_controls(attempt_id, forward_steers_to_mail=True, conn=conn)
-                store.append_event("attempt.end", {"attempt_id": attempt_id, "error": mism_err}, task_id=task_id, conn=conn)
+                store.append_event(
+                    "attempt.end",
+                    {"attempt_id": attempt_id, "ok": False, "error": mism_err, "phase": "failed",
+                     "spawned": False, "cleanup_verified": None, "contained": False, "uncontained_fallback": False},
+                    task_id=task_id, conn=conn,
+                )
             release_leases(store, attempt_id)
             final_st = _finish_attempt_state(store, task_id, attempt_id, "held", mism_msg)
             return compact("run", ok=False, task=task_id, state=final_st, summary=mism_msg, reason=mism_err)
@@ -419,16 +424,29 @@ def execute_task(
         run_cwd = base_cwd
         base_sha: str | None = None
 
+        pred_sha: str | None = None
+        if not write_mode and role == "review" and task.get("after"):
+            for pred_id in task["after"]:
+                pr = store.query_one("SELECT head FROM task WHERE id = ?", (int(pred_id),))
+                if pr and pr["head"]:
+                    pred_sha = str(pr["head"])
+                    break
+        will_create_review_wt = bool(pred_sha and (base_cwd / ".git").exists())
         needs_containment = bool(
-            write_mode or resume_ref or spec.get("resumable") or spec.get("live_steer")
+            write_mode or will_create_review_wt or resume_ref or spec.get("resumable") or spec.get("live_steer")
             or str(spec.get("permission") or "") not in ("", "read-only")
         )
         if sys.platform == "linux" and needs_containment and not containment_available():
-            msg = "Linux user systemd manager unavailable (systemd-run --user --scope required for write, resumable, live-steer, or session tasks)"
+            msg = "Linux user systemd manager unavailable (systemd-run --user --scope required for write, review worktree, resumable, live-steer, or session tasks)"
             with store.tx() as conn:
                 conn.execute("UPDATE attempt SET ended = ?, error = 'containment_unavailable', phase = 'failed' WHERE id = ?", (now_ms(), attempt_id))
                 store.expire_attempt_controls(attempt_id, forward_steers_to_mail=True, conn=conn)
-                store.append_event("attempt.end", {"attempt_id": attempt_id, "error": "containment_unavailable"}, task_id=task_id, conn=conn)
+                store.append_event(
+                    "attempt.end",
+                    {"attempt_id": attempt_id, "ok": False, "error": "containment_unavailable", "phase": "failed",
+                     "spawned": False, "cleanup_verified": None, "contained": False, "uncontained_fallback": False},
+                    task_id=task_id, conn=conn,
+                )
             release_leases(store, attempt_id)
             final_st = _finish_attempt_state(store, task_id, attempt_id, "held", msg)
             return compact("run", ok=False, task=task_id, state=final_st, summary=msg, reason="containment_unavailable")
@@ -446,12 +464,6 @@ def execute_task(
             wt_lease_held = True
         elif role == "review" and task.get("after"):
             # Independent review: bind cleanly to detached predecessor commit (Seat 3 High #12)
-            pred_sha = None
-            for pred_id in task["after"]:
-                pr = store.query_one("SELECT head FROM task WHERE id = ?", (int(pred_id),))
-                if pr and pr["head"]:
-                    pred_sha = str(pr["head"])
-                    break
             if pred_sha and (base_cwd / ".git").exists():
                 review_wt, _, base_sha = create_worktree(base_cwd, state_root, f"rev-t{task_id}-a{attempt_id}", base_ref=pred_sha, detached=True)
                 review_base_repo = base_cwd
@@ -510,6 +522,7 @@ def execute_task(
             live_steer=live_steer, exact_model=bool(spec.get("exact_model")),
             verify_model_on_first_event=bool(resume_ref and asked_model),
             release_worktree_lease=not write_mode,
+            require_containment=needs_containment,
         )
 
         # Preserve prior valid session_id if this failed attempt captured none!
@@ -532,6 +545,7 @@ def execute_task(
             model_extra["resume_ref"] = final_sid
         if res.get("uncontained_fallback"):
             model_extra["cleanup_verified"] = False
+            model_extra["contained"] = bool(res.get("contained", False))
             model_extra["uncontained_fallback"] = True
 
         if res.get("cleanup_verified") is False and not res.get("uncontained_fallback"):
@@ -552,7 +566,12 @@ def execute_task(
                 served_model=res.get("served_model"), served_vendor=res.get("served_vendor"),
                 proof=res.get("proof"), summary=res.get("summary") or unk_reason,
                 log_path=res.get("log_path"), reason=orig_err,
-                extra={**model_extra, "cleanup_verified": False},
+                extra={
+                    **model_extra,
+                    "cleanup_verified": False,
+                    "contained": bool(res.get("contained", False)),
+                    "uncontained_fallback": False,
+                },
             )
 
         arow = store.query_one("SELECT after_stop FROM attempt WHERE id = ?", (int(attempt_id),))
@@ -682,9 +701,15 @@ def execute_task(
         err = f"execution_error: {str(exc)[:180]}"
         ar_exc = store.query_one("SELECT phase FROM attempt WHERE id = ?", (int(attempt_id),))
         with store.tx() as conn:
-            conn.execute("UPDATE attempt SET ended = ?, error = ?, phase = 'failed' WHERE id = ? AND ended IS NULL", (now_ms(), err, attempt_id))
+            cur_exc = conn.execute("UPDATE attempt SET ended = ?, error = ?, phase = 'failed' WHERE id = ? AND ended IS NULL", (now_ms(), err, attempt_id))
             store.expire_attempt_controls(attempt_id, forward_steers_to_mail=True, conn=conn)
-            store.append_event("attempt.end", {"attempt_id": attempt_id, "error": err}, task_id=task_id, conn=conn)
+            if cur_exc.rowcount == 1:
+                store.append_event(
+                    "attempt.end",
+                    {"attempt_id": attempt_id, "ok": False, "error": err, "phase": "failed",
+                     "spawned": False, "cleanup_verified": None, "contained": False, "uncontained_fallback": False},
+                    task_id=task_id, conn=conn,
+                )
         if ar_exc and ar_exc["phase"] == "cleanup_unverified":
             unk_reason = f"cleanup_unverified: {err}"
             with store.tx() as conn:
@@ -751,8 +776,26 @@ def _run_wave_parallel(state_root: Path, max_workers: int, *, full: bool = False
     return results
 
 
+_IMPORT_BOOL_KEYS = (
+    "write", "resumable", "live_steer", "exact_model", "side_effects", "requires_paid", "red_first",
+)
+
+
 def import_wave_jsonl(store: Store, jsonl_path: Path, default_cwd: Path) -> list[int]:
-    items = [json.loads(ln) for ln in jsonl_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    items: list[dict[str, Any]] = []
+    for line_no, ln in enumerate(jsonl_path.read_text(encoding="utf-8").splitlines(), start=1):
+        if not ln.strip():
+            continue
+        item = json.loads(ln)
+        if not isinstance(item, dict):
+            raise _ArgTypeError(f"row {line_no}: expected JSON object, got {type(item).__name__}")
+        for bk in _IMPORT_BOOL_KEYS:
+            val = item.get(bk)
+            if val is not None and not isinstance(val, bool):
+                raise _ArgTypeError(
+                    f"row {line_no}: invalid boolean for {bk!r}: expected true or false, got {type(val).__name__}"
+                )
+        items.append(item)
     key_to_id: dict[str, int] = {}
     created: list[int] = []
     for item in items:
@@ -764,7 +807,7 @@ def import_wave_jsonl(store: Store, jsonl_path: Path, default_cwd: Path) -> list
             "title": item.get("title") or item.get("id"),
             "prompt": item.get("prompt", ""),
             "cwd": str(Path(item.get("cwd") or default_cwd).resolve()),
-            "write": bool(item.get("write")),
+            "write": bool(item.get("write") is True),
             "check": item.get("check"),
             "cli": item.get("cli"),
             "account": item.get("account"),
@@ -938,7 +981,15 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
         return compact(verb, ok=False, summary=str(exc), reason="invalid_argument_type")
 
 
+_DISPATCH_BOOL_KEYS = (
+    "all", "full", "write", "exact_model", "red_first", "resumable", "live_steer",
+    "requeue", "fresh", "quota_brake", "cancel", "approve_once", "now", "merge", "require_review",
+)
+
+
 def _dispatch_verb_inner(verb: str, args: dict[str, Any], *, state_root: Path | None = None) -> dict[str, Any]:
+    for _bk in _DISPATCH_BOOL_KEYS:
+        _strict_bool(args, _bk)
     root = (state_root or default_state_root(Path(args.get("cwd") or Path.cwd()))).resolve()
     with open_store(root) as store:
         sync_accounts_from_registry(store)

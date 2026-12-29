@@ -26,9 +26,9 @@ from summon_core.lease import FAR_FUTURE_MS, acquire_lease, release_leases
 from summon_core.live_codex import run_codex_app_server_turn
 from summon_core.liveness import LivenessTracker
 from summon_core.proc import (
-    birth_token_pid, close_job, containment_available, is_process_alive, kill_pid_tree,
-    make_scope_unit_hint, process_birth_token, spawn_contained, stop_scope_unit, stop_tree,
-    verify_descendants_dead,
+    ContainmentUnavailableError, birth_token_pid, close_job, containment_available,
+    is_process_alive, kill_pid_tree, make_scope_unit_hint, process_birth_token, spawn_contained,
+    stop_scope_unit, stop_tree, verify_descendants_dead,
 )
 from summon_core.store import Store, canonical_json, now_ms
 
@@ -318,7 +318,8 @@ def _finalize_attempt(
     session_id: str | None = None, effort_served: str | None = None,
     rate_limits: list[Any] | None = None, cred_exp_ms: int | None = None,
     phase: str | None = None, cli_name: str | None = None,
-    cleanup_verified: bool = True,
+    spawned: bool = True,
+    cleanup_verified: bool | None = True,
     contained: bool = True,
     uncontained_fallback: bool = False,
 ) -> None:
@@ -338,7 +339,10 @@ def _finalize_attempt(
                 dur = max(10.0, min(3600.0, ((int(rst) - now_ms()) / 1000.0) if rst else 60.0))
                 add_cooldown(store, account_alias, f"rate_limit rejected ({wd.get('kind')})", duration_s=dur)
                 break
-    cleanup_fatal = (not cleanup_verified) and (not uncontained_fallback)
+    cleanup_fatal = bool(spawned and (cleanup_verified is False) and (not uncontained_fallback))
+    ev_cv = (bool(cleanup_verified) if cleanup_verified is not None else False) if spawned else None
+    ev_ct = bool(contained) if spawned else False
+    ev_fb = bool(uncontained_fallback) if spawned else False
     if cleanup_fatal:
         final_phase = "cleanup_unverified"
     else:
@@ -366,8 +370,8 @@ def _finalize_attempt(
             "attempt.end",
             {"attempt_id": attempt_id, "ok": ok, "served": served_model, "vendor": served_vendor,
              "proof": proof, "error": error_kind, "error_sig": err_sig, "session_id": session_id,
-             "phase": final_phase, "cleanup_verified": bool(cleanup_verified),
-             "contained": bool(contained), "uncontained_fallback": bool(uncontained_fallback)},
+             "phase": final_phase, "spawned": bool(spawned), "cleanup_verified": ev_cv,
+             "contained": ev_ct, "uncontained_fallback": ev_fb},
             task_id=int(task_id), conn=conn,
         )
     if not ok and error_kind and cli_name:
@@ -379,10 +383,16 @@ def _fail_early(store: Store, task_id: int, attempt_id: int | None, error_kind: 
         with store.tx() as conn:
             conn.execute("UPDATE attempt SET ended = ?, error = ?, phase = 'failed' WHERE id = ?", (now_ms(), error_kind, int(attempt_id)))
             store.expire_attempt_controls(int(attempt_id), forward_steers_to_mail=True, conn=conn)
-            store.append_event("attempt.end", {"attempt_id": int(attempt_id), "error": error_kind}, task_id=int(task_id), conn=conn)
+            store.append_event(
+                "attempt.end",
+                {"attempt_id": int(attempt_id), "ok": False, "error": error_kind, "phase": "failed",
+                 "spawned": False, "cleanup_verified": None, "contained": False, "uncontained_fallback": False},
+                task_id=int(task_id), conn=conn,
+            )
         release_leases(store, int(attempt_id))
     return {"ok": False, "attempt_id": attempt_id, "error_kind": error_kind, "summary": summary,
-            "served_model": None, "served_vendor": None, "proof": "absent"}
+            "served_model": None, "served_vendor": None, "proof": "absent",
+            "spawned": False, "cleanup_verified": None, "contained": False, "uncontained_fallback": False}
 
 
 def _pin_attempt_leases_indeterminate(store: Store, task_id: int, attempt_id: int, reason: str) -> None:
@@ -431,6 +441,7 @@ def run_attempt(
     exact_model: bool = False,
     verify_model_on_first_event: bool = False,
     release_worktree_lease: bool = True,
+    require_containment: bool = False,
 ) -> dict[str, Any]:
     """Execute one contained headless adapter turn with live steering & guaranteed cleanup."""
     adapter = get_adapter(account["cli"])
@@ -454,7 +465,7 @@ def run_attempt(
         return _fail_early(store, task_id, attempt_id, "build_failed", f"build_failed: {str(exc)[:180]}")
 
     steer_mode = _effective_steer_mode(adapter, cmd, resumable=resumable, resume_ref=canon_sid)
-    needs_containment = bool(permission != "read-only" or canon_sid or resumable or live_steer)
+    needs_containment = bool(require_containment or permission != "read-only" or canon_sid or resumable or live_steer)
     if sys.platform == "linux" and needs_containment and not containment_available():
         return _fail_early(
             store, task_id, attempt_id, "containment_unavailable",
@@ -481,30 +492,45 @@ def run_attempt(
                          (base_sha, steer_mode, effort, int(attempt_id)))
         if wt_resource and acquire_lease(store, wt_resource, int(attempt_id), conn=conn) is None:
             conn.execute("UPDATE attempt SET ended = ?, error = 'worktree_busy', phase = 'failed' WHERE id = ?", (now_ms(), int(attempt_id)))
+            store.append_event(
+                "attempt.end",
+                {"attempt_id": int(attempt_id), "ok": False, "error": "worktree_busy", "phase": "failed",
+                 "spawned": False, "cleanup_verified": None, "contained": False, "uncontained_fallback": False},
+                task_id=int(task_id), conn=conn,
+            )
             return {"ok": False, "attempt_id": attempt_id, "error_kind": "worktree_busy",
                     "summary": f"worktree locked by another active attempt: {cwd}",
-                    "served_model": None, "served_vendor": None, "proof": "absent"}
+                    "served_model": None, "served_vendor": None, "proof": "absent",
+                    "spawned": False, "cleanup_verified": None, "contained": False, "uncontained_fallback": False}
         if canon_sid and acquire_lease(store, f"session:{adapter.name}:{canon_sid}", int(attempt_id), conn=conn) is None:
             conn.execute("UPDATE attempt SET ended = ?, error = 'session_busy', phase = 'failed' WHERE id = ?", (now_ms(), int(attempt_id)))
+            store.append_event(
+                "attempt.end",
+                {"attempt_id": int(attempt_id), "ok": False, "error": "session_busy", "phase": "failed",
+                 "spawned": False, "cleanup_verified": None, "contained": False, "uncontained_fallback": False},
+                task_id=int(task_id), conn=conn,
+            )
             release_leases(store, int(attempt_id), conn=conn)
             return {"ok": False, "attempt_id": attempt_id, "error_kind": "session_busy",
                     "summary": f"session {adapter.name}:{canon_sid} already has an active writer",
-                    "served_model": None, "served_vendor": None, "proof": "absent"}
+                    "served_model": None, "served_vendor": None, "proof": "absent",
+                    "spawned": False, "cleanup_verified": None, "contained": False, "uncontained_fallback": False}
 
     log_path = logs_dir / f"attempt-{attempt_id}.log"
     if cmd.transport == "codex_app_server":
-        codex_cleanup_ok = False
-        codex_contained = True
-        codex_uncontained_fb = False
+        codex_fatal = True
         try:
             res = run_codex_app_server_turn(
                 store, task_id, int(attempt_id), cmd, req, cwd, log_path, cmd.env,
                 wall_timeout_s=wall_timeout_s, silence_timeout_s=silence_timeout_s,
                 memory_limit_mb=memory_limit_mb, exact_model=(exact_model or verify_model_on_first_event),
+                require_containment=needs_containment,
             )
-            codex_cleanup_ok = bool(res.get("cleanup_verified", True))
-            codex_contained = bool(res.get("contained", True))
-            codex_uncontained_fb = bool(res.get("uncontained_fallback", False))
+            codex_spawned = bool(res.get("spawned", True))
+            codex_cleanup_ok = res.get("cleanup_verified", True if codex_spawned else None)
+            codex_contained = bool(res.get("contained", True)) if codex_spawned else False
+            codex_uncontained_fb = bool(res.get("uncontained_fallback", False)) if codex_spawned else False
+            codex_fatal = bool(codex_spawned and (codex_cleanup_ok is False) and (not codex_uncontained_fb))
             _finalize_attempt(
                 store, task_id, int(attempt_id), account["alias"],
                 ok=res["ok"], served_model=res.get("served_model"), served_vendor=res.get("served_vendor"),
@@ -512,15 +538,16 @@ def run_attempt(
                 summary=res.get("summary") or "", exit_code=int(res.get("exit_code") or 0),
                 usage=res.get("usage") or {}, session_id=res.get("session_id"), effort_served=res.get("effort_served"),
                 rate_limits=res.get("rate_limits"), cred_exp_ms=res.get("cred_exp_ms"),
-                cli_name=account["cli"], cleanup_verified=codex_cleanup_ok,
+                cli_name=account["cli"], spawned=codex_spawned, cleanup_verified=codex_cleanup_ok,
                 contained=codex_contained, uncontained_fallback=codex_uncontained_fb,
             )
             return {
-                **res, "steer_mode": steer_mode, "cleanup_verified": codex_cleanup_ok,
-                "contained": codex_contained, "uncontained_fallback": codex_uncontained_fb,
+                **res, "steer_mode": steer_mode, "spawned": codex_spawned,
+                "cleanup_verified": codex_cleanup_ok, "contained": codex_contained,
+                "uncontained_fallback": codex_uncontained_fb,
             }
         finally:
-            if not codex_cleanup_ok and not codex_uncontained_fb:
+            if codex_fatal:
                 _pin_attempt_leases_indeterminate(store, task_id, int(attempt_id), "codex stop_tree unverified")
             else:
                 _release_non_worktree_leases(store, int(attempt_id), release_worktree=release_worktree_lease, wt_resource=wt_resource)
@@ -560,13 +587,15 @@ def run_attempt(
     tree_contained = True
     tree_stopped = True
     leader_exited = True
-    cleanup_verified = True
+    cleanup_verified: bool | None = None
     uncontained_fallback = False
     cleanup_fatal = False
     has_structured_events = callable(getattr(adapter, "parse_event", None))
 
-    def _cleanup_policy(extra_session: bool = False) -> tuple[bool, bool]:
-        if not cp_spawned or tree_stopped:
+    def _cleanup_policy(extra_session: bool = False) -> tuple[bool | None, bool]:
+        if not cp_spawned:
+            return None, False
+        if tree_stopped:
             return True, False
         has_excl = bool(
             extra_session or wt_resource or session_locked or live_session_id or canon_sid
@@ -604,7 +633,10 @@ def run_attempt(
         unit_hint = make_scope_unit_hint(root_tag, int(attempt_id))
         with store.tx() as conn:
             conn.execute("UPDATE attempt SET launch_state = 'spawning', scope_unit = ? WHERE id = ?", (unit_hint, attempt_id))
-        cp = spawn_contained(cmd.argv, cwd=str(cwd), env=env, stdin_pipe=use_stdin, memory_limit_mb=memory_limit_mb, unit_hint=unit_hint)
+        cp = spawn_contained(
+            cmd.argv, cwd=str(cwd), env=env, stdin_pipe=use_stdin,
+            memory_limit_mb=memory_limit_mb, require_containment=needs_containment, unit_hint=unit_hint,
+        )
         cp_spawned = True
         tree_contained = bool(cp.contained)
         with store.tx() as conn:
@@ -781,6 +813,22 @@ def run_attempt(
             exit_code = int(saved_cp.proc.returncode or 0) if saved_cp.proc.poll() is not None else -1
         else:
             exit_code = -1
+    except ContainmentUnavailableError as exc:
+        msg_cu = str(exc)[:180]
+        _finalize_attempt(
+            store, task_id, int(attempt_id), account["alias"],
+            ok=False, served_model=None, served_vendor=None, proof="absent",
+            error_kind="containment_unavailable", summary=msg_cu, exit_code=-1, usage={},
+            session_id=live_session_id, rate_limits=observed_rates, cred_exp_ms=observed_cred_exp,
+            cli_name=account["cli"], spawned=False, cleanup_verified=None,
+            contained=False, uncontained_fallback=False,
+        )
+        return {"ok": False, "attempt_id": attempt_id, "exit_code": -1,
+                "error_kind": "containment_unavailable", "summary": msg_cu, "log_path": str(log_path),
+                "served_model": None, "served_vendor": None, "proof": "absent",
+                "session_id": live_session_id, "steer_mode": steer_mode,
+                "spawned": False, "cleanup_verified": None, "contained": False,
+                "uncontained_fallback": False}
     except BaseException as exc:
         if t_in is not None:
             if not stdin_eof_sent:
@@ -803,8 +851,8 @@ def run_attempt(
             error_kind=immediate_abort or graceful_stop or "spawn_failed",
             summary=abort_summary or str(exc)[:180], exit_code=-1, usage={},
             session_id=live_session_id, rate_limits=observed_rates, cred_exp_ms=observed_cred_exp,
-            cli_name=account["cli"], cleanup_verified=cleanup_verified,
-            contained=tree_contained, uncontained_fallback=uncontained_fallback,
+            cli_name=account["cli"], spawned=cp_spawned, cleanup_verified=cleanup_verified,
+            contained=(tree_contained if cp_spawned else False), uncontained_fallback=uncontained_fallback,
         )
         raise
     finally:
@@ -824,7 +872,7 @@ def run_attempt(
                     pass
         finally:
             cleanup_verified, uncontained_fallback = _cleanup_policy()
-            cleanup_fatal = (not cleanup_verified) and (not uncontained_fallback)
+            cleanup_fatal = bool(cp_spawned and (cleanup_verified is False) and (not uncontained_fallback))
             if cleanup_fatal:
                 _pin_attempt_leases_indeterminate(store, task_id, int(attempt_id), "stop_tree unverified")
             else:
@@ -840,14 +888,15 @@ def run_attempt(
             ok=False, served_model=first_model_seen, served_vendor=None, proof="reported" if first_model_seen else "absent",
             error_kind=abort_reason, summary=abort_summary or abort_reason, exit_code=exit_code, usage={},
             session_id=live_session_id, rate_limits=observed_rates, cred_exp_ms=observed_cred_exp,
-            cli_name=account["cli"], cleanup_verified=cleanup_verified,
-            contained=tree_contained, uncontained_fallback=uncontained_fallback,
+            cli_name=account["cli"], spawned=cp_spawned, cleanup_verified=cleanup_verified,
+            contained=(tree_contained if cp_spawned else False), uncontained_fallback=uncontained_fallback,
         )
         return {"ok": False, "attempt_id": attempt_id, "exit_code": exit_code, "error_kind": abort_reason,
                 "summary": abort_summary or abort_reason, "log_path": str(log_path),
                 "served_model": first_model_seen, "served_vendor": None, "proof": "reported" if first_model_seen else "absent",
                 "session_id": live_session_id, "steer_mode": steer_mode,
-                "cleanup_verified": cleanup_verified, "contained": tree_contained,
+                "spawned": cp_spawned, "cleanup_verified": cleanup_verified,
+                "contained": (tree_contained if cp_spawned else False),
                 "uncontained_fallback": uncontained_fallback}
 
     stdout_txt = out_chunks.getvalue().decode("utf-8", errors="replace")
@@ -855,7 +904,7 @@ def run_attempt(
     parsed = adapter.parse_output(stdout_txt, stderr_txt, exit_code)
     if cp_spawned and not tree_stopped:
         cv2, fb2 = _cleanup_policy(extra_session=bool(parsed.session_id))
-        if not cv2 and not fb2:
+        if (cv2 is False) and not fb2:
             if parsed.session_id:
                 acquire_lease(store, f"session:{adapter.name}:{parsed.session_id}", int(attempt_id))
             _pin_attempt_leases_indeterminate(store, task_id, int(attempt_id), "uncontained launch with session")
@@ -868,7 +917,7 @@ def run_attempt(
                 exit_code=exit_code, usage=parsed.usage, session_id=parsed.session_id or live_session_id,
                 effort_served=parsed.effort_served, rate_limits=parsed.rate_limits or observed_rates,
                 cred_exp_ms=parsed.credential_expires_at_ms or observed_cred_exp,
-                cli_name=account["cli"], cleanup_verified=False,
+                cli_name=account["cli"], spawned=True, cleanup_verified=False,
                 contained=tree_contained, uncontained_fallback=False,
             )
             return {
@@ -878,7 +927,7 @@ def run_attempt(
                 "served_model": parsed.served_model, "served_vendor": parsed.served_vendor,
                 "proof": parsed.proof, "usage": parsed.usage, "log_path": str(log_path),
                 "session_id": parsed.session_id or live_session_id, "effort_served": parsed.effort_served,
-                "steer_mode": steer_mode, "cleanup_verified": False,
+                "steer_mode": steer_mode, "spawned": True, "cleanup_verified": False,
                 "contained": tree_contained, "uncontained_fallback": False,
             }
         cleanup_verified, uncontained_fallback = cv2, fb2
@@ -889,14 +938,16 @@ def run_attempt(
             proof=parsed.proof, error_kind="resume_session_mismatch",
             summary=f"resume mismatch: asked={canon_sid!r} got={parsed.session_id!r}",
             exit_code=exit_code, usage=parsed.usage, session_id=parsed.session_id, cli_name=account["cli"],
-            cleanup_verified=cleanup_verified, contained=tree_contained, uncontained_fallback=uncontained_fallback,
+            spawned=cp_spawned, cleanup_verified=cleanup_verified,
+            contained=(tree_contained if cp_spawned else False), uncontained_fallback=uncontained_fallback,
         )
         return {"ok": False, "attempt_id": attempt_id, "exit_code": exit_code, "error_kind": "resume_session_mismatch",
                 "summary": f"resume mismatch: asked={canon_sid!r} got={parsed.session_id!r}",
                 "log_path": str(log_path), "served_model": parsed.served_model,
                 "served_vendor": parsed.served_vendor, "proof": parsed.proof,
                 "session_id": parsed.session_id, "steer_mode": steer_mode,
-                "cleanup_verified": cleanup_verified, "contained": tree_contained,
+                "spawned": cp_spawned, "cleanup_verified": cleanup_verified,
+                "contained": (tree_contained if cp_spawned else False),
                 "uncontained_fallback": uncontained_fallback}
     _finalize_attempt(
         store, task_id, int(attempt_id), account["alias"],
@@ -905,7 +956,8 @@ def run_attempt(
         exit_code=exit_code, usage=parsed.usage, session_id=parsed.session_id or live_session_id,
         effort_served=parsed.effort_served, rate_limits=parsed.rate_limits or observed_rates,
         cred_exp_ms=parsed.credential_expires_at_ms or observed_cred_exp, cli_name=account["cli"],
-        cleanup_verified=cleanup_verified, contained=tree_contained, uncontained_fallback=uncontained_fallback,
+        spawned=cp_spawned, cleanup_verified=cleanup_verified,
+        contained=(tree_contained if cp_spawned else False), uncontained_fallback=uncontained_fallback,
     )
     return {
         "ok": parsed.ok, "attempt_id": attempt_id, "exit_code": exit_code,
@@ -913,6 +965,6 @@ def run_attempt(
         "served_model": parsed.served_model, "served_vendor": parsed.served_vendor,
         "proof": parsed.proof, "usage": parsed.usage, "log_path": str(log_path),
         "session_id": parsed.session_id or live_session_id, "effort_served": parsed.effort_served,
-        "steer_mode": steer_mode, "cleanup_verified": cleanup_verified,
-        "contained": tree_contained, "uncontained_fallback": uncontained_fallback,
+        "steer_mode": steer_mode, "spawned": cp_spawned, "cleanup_verified": cleanup_verified,
+        "contained": (tree_contained if cp_spawned else False), "uncontained_fallback": uncontained_fallback,
     }

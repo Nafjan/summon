@@ -1521,7 +1521,7 @@ def test_wave_a9_after_reconcile_prelaunch_containment_and_fallback_evidence(
             t_ro = st.add_task({"title": "ro_nocont", "prompt": "p", "cwd": str(repo), "cli": "claude", "account": "a1"})
             r_ro = execute_task(st, t_ro, sr)
             assert r_ro["ok"] is True and r_ro["state"] == "done"
-            assert r_ro["cleanup_verified"] is False and r_ro["uncontained_fallback"] is True
+            assert r_ro["cleanup_verified"] is False and r_ro["contained"] is False and r_ro["uncontained_fallback"] is True
 
         # Stranded merge:<tid> claim reconciliation remains conservative on same-boot uncontained Linux, succeeds on prior boot / verified scope
         t_mc = st.add_task({"title": "mc_recon", "prompt": "p", "write": True, "cwd": str(repo)})
@@ -1672,6 +1672,226 @@ def test_wave_a11_mcp_strict_schema_and_literal_bool_approval(tmp_path: Path) ->
     # Wire size cap untouched
     tlist = handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     assert len(serialize_rpc(tlist).encode("utf-8")) < 2500
+
+
+def test_wave_a12_toctou_launch_containment_pre_worktree_and_uniform_end_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import summon_core.proc as proc_mod
+    from summon_adapters.base import AuthStatus, ParsedTurn, StreamEvent, TurnCommand, TurnRequest
+    from summon_core.contract import dispatch_verb, execute_task
+    from summon_core.gate import merge_gate
+    from summon_core.proc import ContainmentUnavailableError, spawn_contained
+
+    monkeypatch.setattr("summon_core.runner.probe_cli_version_cached", lambda _c: None)
+
+    repo = tmp_path / "r_a12"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+    (repo / "f.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    class _SimpleStub:
+        name = "claude"
+        supports_read_only = True
+        isolation_level = "verified"
+        home_env_var = "CLAUDE_CONFIG_DIR"
+        steer_mode = "live"
+        def build_command(self, req: TurnRequest) -> TurnCommand:
+            return TurnCommand(argv=[sys.executable, "-c", "import json; print(json.dumps({'type':'result','result':'OK'}))"])
+        def parse_event(self, ln: str) -> StreamEvent | None:
+            return StreamEvent("result", text="OK")
+        def parse_output(self, stdout: str, stderr: str, exit_code: int) -> ParsedTurn:
+            return ParsedTurn(ok=True, text="OK", summary="OK", served_model="m1", served_vendor="anthropic", proof="reported")
+        def probe_auth(self, account_home=None): return AuthStatus("authenticated", "ok")
+        def probe_quota(self, account_home=None): return []
+
+    class _CodexStub:
+        name = "codex"
+        supports_read_only = True
+        isolation_level = "verified"
+        home_env_var = "CODEX_HOME"
+        steer_mode = "live"
+        def build_command(self, req: TurnRequest) -> TurnCommand:
+            return TurnCommand(argv=[sys.executable, "-c", "pass"], keep_stdin_open=True, transport="codex_app_server")
+        def parse_output(self, stdout: str, stderr: str, exit_code: int) -> ParsedTurn:
+            return ParsedTurn(ok=False, text="", summary="unused", error_kind="provider_error")
+        def probe_auth(self, account_home=None): return AuthStatus("authenticated", "ok")
+        def probe_quota(self, account_home=None): return []
+
+    if os.name == "nt":
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(proc_mod, "_JOB_AVAILABLE", False)
+            mp.setattr(proc_mod, "_k32", None)
+            mp.setattr(proc_mod.os, "kill", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("os.kill called on Windows")))
+            assert proc_mod.process_birth_token(os.getpid()) is None
+
+    # 1. TOCTOU in spawn_contained on Linux: intercept ONLY proc.py Popen (keep _NT intact for CREATE_NO_WINDOW)
+    real_sub = proc_mod.subprocess
+    popen_argvs: list[list[str]] = []
+
+    class _ProcSubprocessProxy:
+        def __getattr__(self, name: str):
+            return getattr(real_sub, name)
+
+        @staticmethod
+        def Popen(argv, *a, **k):
+            popen_argvs.append(list(argv))
+            return real_sub.Popen(argv, *a, **k)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(proc_mod.sys, "platform", "linux")
+        mp.setattr(proc_mod, "_JOB_AVAILABLE", False)
+        mp.setattr("summon_core.proc_linux.probe", lambda: False)
+        mp.setattr(proc_mod, "subprocess", _ProcSubprocessProxy())
+        with pytest.raises(ContainmentUnavailableError):
+            spawn_contained([sys.executable, "-c", "pass"], stdin_pipe=False, require_containment=True)
+        assert popen_argvs == []
+        cp_ro = spawn_contained([sys.executable, "-c", "pass"], stdin_pipe=False, require_containment=False)
+        assert len(popen_argvs) == 1 and cp_ro.contained is False
+        assert cp_ro.proc.wait(timeout=5) == 0
+
+    sr = tmp_path / "sr_a12"
+    with open_store(sr) as st:
+        st.upsert_account("a1", "claude", "default:claude", slots=1, auth="authenticated")
+        st.upsert_account("cx", "codex", "default:codex", slots=1, auth="authenticated")
+        monkeypatch.setattr("summon_core.contract.probe_cli_default_model", lambda _c, _h: {"model": None})
+
+        # TOCTOU between contract/runner pre-check (True) and proc_linux.probe at launch (False)
+        popen_argvs.clear()
+        t_toctou = st.add_task({"title": "toctou", "prompt": "p", "cwd": str(repo), "cli": "claude", "account": "a1", "resumable": True})
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("summon_core.contract.sys.platform", "linux")
+            mp.setattr("summon_core.contract.containment_available", lambda: True)
+            mp.setattr("summon_core.runner.sys.platform", "linux")
+            mp.setattr("summon_core.runner.containment_available", lambda: True)
+            mp.setattr("summon_core.runner.get_adapter", lambda _n: _SimpleStub())
+            mp.setattr(proc_mod.sys, "platform", "linux")
+            mp.setattr(proc_mod, "_JOB_AVAILABLE", False)
+            mp.setattr("summon_core.proc_linux.probe", lambda: False)
+            mp.setattr(proc_mod, "subprocess", _ProcSubprocessProxy())
+            r_t = execute_task(st, t_toctou, sr)
+        assert r_t["ok"] is False and r_t["state"] == "held" and r_t["reason"] == "containment_unavailable"
+        assert popen_argvs == []
+        ev_t = json.loads(st.query_one("SELECT data_json FROM event WHERE task = ? AND kind = 'attempt.end' ORDER BY seq DESC LIMIT 1", (t_toctou,))["data_json"])
+        assert ev_t["spawned"] is False and ev_t["cleanup_verified"] is None and ev_t["contained"] is False and ev_t["uncontained_fallback"] is False
+
+        # live_codex TOCTOU: containment_available True, proc_linux.probe False at launch
+        popen_argvs.clear()
+        t_cx_toctou = st.add_task({"title": "cx_toctou", "prompt": "p", "cwd": str(repo), "cli": "codex", "account": "cx", "resumable": True})
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("summon_core.contract.sys.platform", "linux")
+            mp.setattr("summon_core.contract.containment_available", lambda: True)
+            mp.setattr("summon_core.runner.sys.platform", "linux")
+            mp.setattr("summon_core.runner.containment_available", lambda: True)
+            mp.setattr("summon_core.runner.get_adapter", lambda _n: _CodexStub())
+            mp.setattr(proc_mod.sys, "platform", "linux")
+            mp.setattr(proc_mod, "_JOB_AVAILABLE", False)
+            mp.setattr("summon_core.proc_linux.probe", lambda: False)
+            mp.setattr(proc_mod, "subprocess", _ProcSubprocessProxy())
+            r_cx = execute_task(st, t_cx_toctou, sr)
+        assert r_cx["ok"] is False and r_cx["state"] == "held" and r_cx["reason"] == "containment_unavailable"
+        assert popen_argvs == []
+        ev_cx = json.loads(st.query_one("SELECT data_json FROM event WHERE task = ? AND kind = 'attempt.end' ORDER BY seq DESC LIMIT 1", (t_cx_toctou,))["data_json"])
+        assert ev_cx["spawned"] is False and ev_cx["cleanup_verified"] is None and ev_cx["contained"] is False and ev_cx["uncontained_fallback"] is False
+
+        # 2. Pre-worktree check in merge_gate and review execute_task + merge_gate TOCTOU
+        wt_calls = {"gate": 0, "rev": 0}
+        t_mg = st.add_task({"title": "mg12", "prompt": "p", "write": True, "cwd": str(repo)})
+        a_mg = int(st._conn.execute("INSERT INTO attempt(task, account, head, ended, started, ruling_rev) VALUES (?, 'a1', ?, 1, 1, 0)", (t_mg, head)).lastrowid)
+        st.set_task_state(t_mg, "ready", head=head)
+        st._conn.execute("INSERT INTO gate_receipt(attempt, stage, sha, argv_json, exit_code, log_sha256, at, ruling_rev) VALUES (?, 'head_green', ?, '[]', 0, 'ok', 1, 0)", (a_mg, head))
+        t_rev = st.add_task({"title": "rev12", "prompt": "review", "role": "review", "cwd": str(repo), "cli": "claude", "account": "a1"}, after=[t_mg])
+        st._conn.commit()
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("summon_core.gate.sys.platform", "linux")
+            mp.setattr("summon_core.gate.containment_available", lambda: False)
+            mp.setattr("summon_core.gate.create_worktree", lambda *a, **k: wt_calls.__setitem__("gate", wt_calls["gate"] + 1))
+            mg_res = merge_gate(st, t_mg, repo, sr, target_branch="main")
+            assert mg_res["ok"] is False and "containment_unavailable" in mg_res["reason"]
+            assert wt_calls["gate"] == 0
+            assert st.query_one("SELECT 1 FROM lease WHERE resource = ?", (f"merge:{t_mg}",)) is None
+
+            mp.setattr("summon_core.contract.sys.platform", "linux")
+            mp.setattr("summon_core.contract.containment_available", lambda: False)
+            mp.setattr("summon_core.contract.create_worktree", lambda *a, **k: wt_calls.__setitem__("rev", wt_calls["rev"] + 1))
+            r_rev = execute_task(st, t_rev, sr)
+            assert r_rev["ok"] is False and r_rev["state"] == "held" and r_rev["reason"] == "containment_unavailable"
+            assert wt_calls["rev"] == 0
+        ev_rev = json.loads(st.query_one("SELECT data_json FROM event WHERE task = ? AND kind = 'attempt.end' ORDER BY seq DESC LIMIT 1", (t_rev,))["data_json"])
+        assert ev_rev["spawned"] is False and ev_rev["cleanup_verified"] is None and ev_rev["contained"] is False and ev_rev["uncontained_fallback"] is False
+
+        # merge_gate TOCTOU: containment_available True, proc_linux.probe False at launch
+        popen_argvs.clear()
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("summon_core.gate.sys.platform", "linux")
+            mp.setattr("summon_core.gate.containment_available", lambda: True)
+            mp.setattr(proc_mod.sys, "platform", "linux")
+            mp.setattr(proc_mod, "_JOB_AVAILABLE", False)
+            mp.setattr("summon_core.proc_linux.probe", lambda: False)
+            mp.setattr(proc_mod, "subprocess", _ProcSubprocessProxy())
+            mg_toctou = merge_gate(st, t_mg, repo, sr, target_branch="main")
+        assert mg_toctou["ok"] is False and "containment_unavailable" in mg_toctou["reason"]
+        assert popen_argvs == []
+        assert st.query_one("SELECT 1 FROM lease WHERE resource = ?", (f"merge:{t_mg}",)) is None
+
+        # 3. Exception after attempt.end MUST NOT append a duplicate shorter attempt.end
+        t_exc = st.add_task({"title": "exc12", "prompt": "p", "cwd": str(repo), "cli": "claude", "account": "a1"})
+        def _fake_run_and_raise(store, tid, acct, prompt, cwd, logs_dir, **kw):
+            aid = int(kw["attempt_id"])
+            with store.tx() as conn:
+                conn.execute("UPDATE attempt SET ended = ?, error = 'first_err', phase = 'cleanup_unverified' WHERE id = ?", (now_ms(), aid))
+                store.append_event(
+                    "attempt.end",
+                    {"attempt_id": aid, "ok": False, "error": "first_err", "phase": "cleanup_unverified",
+                     "spawned": True, "cleanup_verified": False, "contained": True, "uncontained_fallback": False},
+                    task_id=tid, conn=conn,
+                )
+            raise RuntimeError("mid-finalize boom")
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("summon_core.contract.run_attempt", _fake_run_and_raise)
+            r_exc = execute_task(st, t_exc, sr)
+        assert r_exc["ok"] is False and r_exc["state"] == "unknown"
+        end_evs = st.query("SELECT data_json FROM event WHERE task = ? AND kind = 'attempt.end' ORDER BY seq ASC", (t_exc,))
+        assert len(end_evs) == 1
+        d_exc = json.loads(end_evs[0]["data_json"])
+        assert d_exc["spawned"] is True and d_exc["cleanup_verified"] is False and d_exc["contained"] is True and d_exc["uncontained_fallback"] is False
+
+        # 4. File 29: strict boolean pre-validation before store open and on task import (no partial batch queued)
+        never_opened = tmp_path / "never_opened"
+        bad_direct = dispatch_verb(
+            "task",
+            {"action": "reply", "title": "1", "prompt": "no", "approve_once": "false", "cwd": str(repo)},
+            state_root=never_opened,
+        )
+        assert bad_direct["ok"] is False and bad_direct["reason"] == "invalid_argument_type"
+        assert never_opened.exists() is False
+
+        for bad_field, bad_val in (("write", "false"), ("red_first", "true")):
+            before_cnt = int(st.query_one("SELECT COUNT(*) AS c FROM task")["c"])
+            bad_fp = tmp_path / f"bad_{bad_field}.jsonl"
+            bad_fp.write_text(
+                json.dumps({"id": "ok1", "title": "first", "prompt": "p", "write": False}) + "\n"
+                + json.dumps({"id": "bad2", "title": "second", "prompt": "p", bad_field: bad_val}) + "\n",
+                encoding="utf-8",
+            )
+            imp_bad = dispatch_verb("task", {"action": "import", "title": str(bad_fp), "cwd": str(repo)}, state_root=sr)
+            assert imp_bad["ok"] is False and imp_bad["reason"] == "invalid_argument_type"
+            assert "row 2" in imp_bad["summary"] and bad_field in imp_bad["summary"]
+            assert int(st.query_one("SELECT COUNT(*) AS c FROM task")["c"]) == before_cnt
+
+        good_fp = tmp_path / "good_ro.jsonl"
+        good_fp.write_text(
+            json.dumps({"id": "ro1", "title": "ro", "prompt": "p", "write": False}) + "\n",
+            encoding="utf-8",
+        )
+        imp_ok = dispatch_verb("task", {"action": "import", "title": str(good_fp), "cwd": str(repo)}, state_root=sr)
+        assert imp_ok["ok"] is True and len(imp_ok["task_ids"]) == 1
+        assert st.get_task(imp_ok["task_ids"][0])["spec"]["write"] is False
 
 
 

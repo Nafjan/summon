@@ -15,7 +15,7 @@ from typing import Any
 from summon_adapters.base import QuotaWindow, TurnCommand, TurnRequest, canonical_vendor, truncate_summary
 from summon_core.lease import acquire_lease
 from summon_core.liveness import LivenessTracker
-from summon_core.proc import close_job, make_scope_unit_hint, spawn_contained, stop_tree
+from summon_core.proc import ContainmentUnavailableError, close_job, make_scope_unit_hint, spawn_contained, stop_tree
 from summon_core.store import Store, now_ms
 
 _OK_TERMINAL = frozenset({"completed", "succeeded", "success"})
@@ -101,6 +101,7 @@ def run_codex_app_server_turn(
     silence_timeout_s: float = 900.0,
     memory_limit_mb: int | None = None,
     exact_model: bool = False,
+    require_containment: bool = False,
 ) -> dict[str, Any]:
     """Run one live Codex app-server turn with ordered non-blocking writes & tree kill."""
     cp = None
@@ -275,7 +276,14 @@ def run_codex_app_server_turn(
         unit_hint = make_scope_unit_hint(root_tag, int(attempt_id))
         with store.tx() as conn:
             conn.execute("UPDATE attempt SET launch_state = 'spawning', scope_unit = ? WHERE id = ?", (unit_hint, attempt_id))
-        cp = spawn_contained(cmd.argv, cwd=str(cwd), env=env, stdin_pipe=True, memory_limit_mb=memory_limit_mb, unit_hint=unit_hint)
+        need_cont = bool(
+            require_containment or req.permission != "read-only"
+            or req.resume_ref or req.resumable or req.live_steer
+        )
+        cp = spawn_contained(
+            cmd.argv, cwd=str(cwd), env=env, stdin_pipe=True,
+            memory_limit_mb=memory_limit_mb, require_containment=need_cont, unit_hint=unit_hint,
+        )
         cp_spawned = True
         tree_contained = bool(cp.contained)
         with store.tx() as conn:
@@ -612,6 +620,9 @@ def run_codex_app_server_turn(
         pending_steer.clear()
     except StopIteration:
         pass
+    except ContainmentUnavailableError as exc:
+        error_kind = "containment_unavailable"
+        err_msg = str(exc)[:180]
     except Exception as exc:
         error_kind = "spawn_failed"
         err_msg = str(exc)[:180]
@@ -629,7 +640,7 @@ def run_codex_app_server_turn(
             leader_exited = bool(cp.proc.poll() is not None)
             close_job(cp)
             cp = None
-        cleanup_verified = bool((not cp_spawned) or tree_stopped)
+        cleanup_verified = None if not cp_spawned else bool(tree_stopped)
         if cp_spawned and not tree_stopped:
             has_excl = bool(
                 thread_id or req.resume_ref or req.permission != "read-only"
@@ -638,7 +649,7 @@ def run_codex_app_server_turn(
             uncontained_fallback = bool(not tree_contained and leader_exited and not has_excl)
         else:
             uncontained_fallback = False
-        cleanup_fatal = bool(cp_spawned and not cleanup_verified and not uncontained_fallback)
+        cleanup_fatal = bool(cp_spawned and (cleanup_verified is False) and not uncontained_fallback)
         try:
             log_fh.close()
         except OSError:
@@ -646,8 +657,9 @@ def run_codex_app_server_turn(
         store.expire_attempt_controls(attempt_id, forward_steers_to_mail=True)
 
     if early_res is not None:
+        early_res["spawned"] = cp_spawned
         early_res["cleanup_verified"] = cleanup_verified
-        early_res["contained"] = tree_contained
+        early_res["contained"] = tree_contained if cp_spawned else False
         early_res["uncontained_fallback"] = uncontained_fallback
         if cleanup_fatal:
             early_res["ok"] = False
@@ -668,6 +680,6 @@ def run_codex_app_server_turn(
         "full_text": full_text, "served_model": final_model,
         "served_vendor": canonical_vendor(final_model), "proof": final_proof,
         "usage": usage, "log_path": str(log_path), "session_id": thread_id, "effort_served": effort_served,
-        "rate_limits": observed_rates, "cleanup_verified": cleanup_verified,
-        "contained": tree_contained, "uncontained_fallback": uncontained_fallback,
+        "rate_limits": observed_rates, "spawned": cp_spawned, "cleanup_verified": cleanup_verified,
+        "contained": (tree_contained if cp_spawned else False), "uncontained_fallback": uncontained_fallback,
     }

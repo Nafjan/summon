@@ -15,6 +15,7 @@ from typing import Mapping
 _NT = os.name == "nt"
 _BOOT_ID_CACHE: str | None = None
 _JOB_AVAILABLE = False
+_k32 = None
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200
 _JobObjectExtendedLimitInformation = 9
@@ -87,6 +88,7 @@ if _NT:  # pragma: no cover - platform-gated Windows kernel32 bindings
         ]
         _JOB_AVAILABLE = True
     except Exception:
+        _k32 = None
         _JOB_AVAILABLE = False
 
 _BOOTSTRAP_PY = (
@@ -186,6 +188,10 @@ def _create_job(memory_limit_mb: int | None) -> tuple[int | None, bool]:
     return int(job), hard_cap
 
 
+class ContainmentUnavailableError(RuntimeError):
+    """Raised before Popen when mandatory OS-level containment is unavailable."""
+
+
 @dataclass
 class ContainedProcess:
     proc: subprocess.Popen[bytes]
@@ -268,7 +274,7 @@ def spawn_contained(
                 w_closed = True
                 proc.kill()
                 proc.wait(timeout=5)
-                raise RuntimeError("mandatory Windows Job Object containment failed")
+                raise ContainmentUnavailableError("containment_unavailable: mandatory Windows Job Object containment failed")
             os.write(w_fd, b"G")
             os.close(w_fd)
             w_closed = True
@@ -304,6 +310,13 @@ def spawn_contained(
             contained = True
         else:
             contained = False
+            if require_containment:
+                raise ContainmentUnavailableError(
+                    "containment_unavailable: Linux user systemd manager unavailable at launch"
+                )
+
+    if require_containment and not contained:
+        raise ContainmentUnavailableError("containment_unavailable: mandatory OS containment unavailable at launch")
 
     proc = subprocess.Popen(
         spawn_argv,
@@ -507,7 +520,7 @@ def process_birth_token(pid: int) -> str | None:
     """Return OS birth identity for a LIVING process, or None if exited/absent."""
     if pid <= 0:
         return None
-    if _NT and _JOB_AVAILABLE:
+    if _NT and _k32 is not None:
         handle = _k32.OpenProcess(0x1000, False, int(pid))
         if not handle:
             return None
@@ -538,6 +551,9 @@ def process_birth_token(pid: int) -> str | None:
             return f"linux:{pid}:{tail[19]}:{boot}" if boot else f"linux:{pid}:{tail[19]}"
         except Exception:
             return None
+    if os.name == "nt":
+        # Never call os.kill(pid, 0) on Windows: signal 0 is CTRL_C_EVENT.
+        return None
     try:
         os.kill(int(pid), 0)
     except OSError:
