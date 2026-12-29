@@ -258,7 +258,8 @@ def benchmark(path, args, stack):
                 if time.monotonic() >= renewal and event["type"] != "result":
                     renewed = measure_api(renew_lease, store, key, attempt, fence, ttl_ms=30_000)
                     if renewed is False:
-                        raise RuntimeError("lease expired or changed owners")
+                        # Stop this worker. Let peers finish so the report includes lost work.
+                        return None
                     if renewed:
                         renewal += 10
                 for control in measure_api(store.poll_pending_controls, task, attempt) or ():
@@ -340,8 +341,11 @@ def benchmark(path, args, stack):
         for (task, attempt, key, fence), error in zip(jobs, results):
             lease = conn.execute("SELECT 1 FROM lease WHERE resource=? AND holder=? AND fence=? "
                                  "AND expires>? AND indeterminate=0", (key, attempt, fence, now_ms())).fetchone()
-            if not lease or release_leases(db, attempt, conn=conn) != 1:
+            if error is None or not lease or release_leases(
+                db, attempt, resource=key, fence=fence, conn=conn
+            ) != 1:
                 lost += 1
+                continue  # Never finalize a task after losing its lease.
             state = "failed" if error else "done"
             conn.execute("UPDATE attempt SET ended=?,phase=? WHERE id=?", (now_ms(), state, attempt))
             conn.execute("UPDATE task SET state=? WHERE id=?", (state, task))
@@ -368,7 +372,8 @@ def benchmark(path, args, stack):
             "control_requests": sent, "controls_queued": len(submitted),
             "terminal_attempts": finished, "remaining_leases": remaining,
             "incremental_peak": {k: round(peak[k] - baseline[k], 2) for k in peak},
-            "wal_peak_bytes": wal_peak, "injected_failures": sum(results),
+            "wal_peak_bytes": wal_peak, "injected_failures": results.count(True),
+            "refused_renewals": results.count(None),
             "scheduled": sum(expected.values()), "missed_schedule": omitted, "lost_events": missing - omitted,
             "duplicate_events": duplicates, "duplicate_admissions": extra_attempts, "lost_leases": lost}
 
