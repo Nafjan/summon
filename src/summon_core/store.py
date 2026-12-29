@@ -786,24 +786,31 @@ class Store:
     def add_task(
         self, spec: dict[str, Any], *, after: list[int] | None = None,
         parent: int | None = None, priority: int = 0, due: int | None = None, note: str = "",
+        conn: sqlite3.Connection | None = None,
     ) -> int:
         if len(note) > MAX_NOTE_CHARS:
             raise ValueError(f"task note exceeds {MAX_NOTE_CHARS} chars")
         deps = [int(d) for d in (after or [])]
-        with self.tx() as conn:
-            cur = conn.execute(
+
+        def _do(c: sqlite3.Connection) -> int:
+            cur = c.execute(
                 "INSERT INTO task(parent, state, spec_json, priority, created, due, note) VALUES (?, 'queued', ?, ?, ?, ?, ?)",
                 (parent, canonical_json(spec), int(priority), now_ms(), due, note),
             )
             tid = int(cur.lastrowid)
-            if parent is not None and self._has_parent_cycle(conn, tid, parent):
+            if parent is not None and self._has_parent_cycle(c, tid, parent):
                 raise ValueError(f"parent cycle detected for task {tid} -> {parent}")
             for pred in deps:
-                if pred == tid or self._has_path_after(conn, pred, tid):
+                if pred == tid or self._has_path_after(c, pred, tid):
                     raise ValueError(f"dependency cycle detected: {tid} after {pred}")
-                conn.execute("INSERT OR IGNORE INTO task_after(task, predecessor) VALUES (?, ?)", (tid, pred))
-            self.append_event("task.add", {"id": tid, "after": deps, "parent": parent}, task_id=tid, conn=conn)
+                c.execute("INSERT OR IGNORE INTO task_after(task, predecessor) VALUES (?, ?)", (tid, pred))
+            self.append_event("task.add", {"id": tid, "after": deps, "parent": parent}, task_id=tid, conn=c)
             return tid
+
+        if conn is not None:
+            return _do(conn)
+        with self.tx() as c:
+            return _do(c)
 
     def get_task(self, task_id: int) -> dict[str, Any] | None:
         row = self.query_one("SELECT * FROM task WHERE id = ?", (task_id,))

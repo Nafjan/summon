@@ -782,11 +782,14 @@ _IMPORT_BOOL_KEYS = (
 
 
 def import_wave_jsonl(store: Store, jsonl_path: Path, default_cwd: Path) -> list[int]:
-    items: list[dict[str, Any]] = []
+    rows: list[tuple[int, dict[str, Any]]] = []
     for line_no, ln in enumerate(jsonl_path.read_text(encoding="utf-8").splitlines(), start=1):
         if not ln.strip():
             continue
-        item = json.loads(ln)
+        try:
+            item = json.loads(ln)
+        except json.JSONDecodeError as exc:
+            raise _ArgTypeError(f"row {line_no}: invalid JSON: {exc.msg}") from exc
         if not isinstance(item, dict):
             raise _ArgTypeError(f"row {line_no}: expected JSON object, got {type(item).__name__}")
         for bk in _IMPORT_BOOL_KEYS:
@@ -795,35 +798,83 @@ def import_wave_jsonl(store: Store, jsonl_path: Path, default_cwd: Path) -> list
                 raise _ArgTypeError(
                     f"row {line_no}: invalid boolean for {bk!r}: expected true or false, got {type(val).__name__}"
                 )
-        items.append(item)
+        for ik in ("priority", "due"):
+            val = item.get(ik)
+            if val is not None and (isinstance(val, bool) or not isinstance(val, int)):
+                raise _ArgTypeError(
+                    f"row {line_no}: invalid integer for {ik!r}: expected int, got {type(val).__name__}"
+                )
+        raw_after = item.get("after")
+        if raw_after is not None and not isinstance(raw_after, list):
+            raise _ArgTypeError(f"row {line_no}: invalid 'after': expected list, got {type(raw_after).__name__}")
+        rows.append((line_no, item))
+
     key_to_id: dict[str, int] = {}
     created: list[int] = []
-    for item in items:
-        raw_after = item.get("after") or []
-        resolved_after = [key_to_id[a] if isinstance(a, str) and a in key_to_id else int(a) for a in raw_after]
-        parent_raw = item.get("parent")
-        parent_id = key_to_id.get(parent_raw) if isinstance(parent_raw, str) and parent_raw in key_to_id else (int(parent_raw) if parent_raw is not None else None)
-        spec: dict[str, Any] = {
-            "title": item.get("title") or item.get("id"),
-            "prompt": item.get("prompt", ""),
-            "cwd": str(Path(item.get("cwd") or default_cwd).resolve()),
-            "write": bool(item.get("write") is True),
-            "check": item.get("check"),
-            "cli": item.get("cli"),
-            "account": item.get("account"),
-            "model": item.get("model"),
-            "role": item.get("role") or "maker",
-            "not_vendor": item.get("not_vendor"),
-            "not_vendor_of": key_to_id.get(item.get("not_vendor_of")) if isinstance(item.get("not_vendor_of"), str) else item.get("not_vendor_of"),
-        }
-        for opt_key in ("pinned_at", "pin_max_age_days", "model_source", "resumable", "live_steer", "effort",
-                        "resume_ref", "exact_model", "side_effects", "requires_paid", "red_first"):
-            if item.get(opt_key) is not None:
-                spec[opt_key] = item[opt_key]
-        tid = store.add_task(spec, after=resolved_after, parent=parent_id, priority=int(item.get("priority") or 0), due=item.get("due"))
-        if item.get("id"):
-            key_to_id[str(item["id"])] = tid
-        created.append(tid)
+    with store.tx() as conn:
+        existing_ids = {int(r["id"]) for r in conn.execute("SELECT id FROM task").fetchall()}
+        seen_keys: set[str] = set()
+
+        def _check_ref(val: Any, field: str, line_no: int) -> None:
+            if isinstance(val, bool):
+                raise _ArgTypeError(f"row {line_no}: invalid {field} reference {val!r}")
+            if isinstance(val, int):
+                if val not in existing_ids:
+                    raise _ArgTypeError(f"row {line_no}: unknown {field} reference {val!r}")
+                return
+            if isinstance(val, str):
+                if val in seen_keys or (val.isdigit() and int(val) in existing_ids):
+                    return
+                raise _ArgTypeError(f"row {line_no}: unknown {field} reference {val!r}")
+            raise _ArgTypeError(f"row {line_no}: invalid {field} reference {val!r}")
+
+        for line_no, item in rows:
+            for dep in (item.get("after") or []):
+                _check_ref(dep, "after", line_no)
+            if item.get("parent") is not None:
+                _check_ref(item["parent"], "parent", line_no)
+            if item.get("not_vendor_of") is not None:
+                _check_ref(item["not_vendor_of"], "not_vendor_of", line_no)
+            if item.get("id"):
+                seen_keys.add(str(item["id"]))
+
+        for _line_no, item in rows:
+            raw_after = item.get("after") or []
+            resolved_after = [key_to_id[a] if isinstance(a, str) and a in key_to_id else int(a) for a in raw_after]
+            parent_raw = item.get("parent")
+            parent_id = (
+                key_to_id[parent_raw] if isinstance(parent_raw, str) and parent_raw in key_to_id
+                else (int(parent_raw) if parent_raw is not None else None)
+            )
+            nv_raw = item.get("not_vendor_of")
+            nv_id = (
+                key_to_id[nv_raw] if isinstance(nv_raw, str) and nv_raw in key_to_id
+                else (int(nv_raw) if nv_raw is not None else None)
+            )
+            spec: dict[str, Any] = {
+                "title": item.get("title") or item.get("id"),
+                "prompt": item.get("prompt", ""),
+                "cwd": str(Path(item.get("cwd") or default_cwd).resolve()),
+                "write": bool(item.get("write") is True),
+                "check": item.get("check"),
+                "cli": item.get("cli"),
+                "account": item.get("account"),
+                "model": item.get("model"),
+                "role": item.get("role") or "maker",
+                "not_vendor": item.get("not_vendor"),
+                "not_vendor_of": nv_id,
+            }
+            for opt_key in ("pinned_at", "pin_max_age_days", "model_source", "resumable", "live_steer", "effort",
+                            "resume_ref", "exact_model", "side_effects", "requires_paid", "red_first"):
+                if item.get(opt_key) is not None:
+                    spec[opt_key] = item[opt_key]
+            tid = store.add_task(
+                spec, after=resolved_after, parent=parent_id,
+                priority=int(item.get("priority") or 0), due=item.get("due"), conn=conn,
+            )
+            if item.get("id"):
+                key_to_id[str(item["id"])] = tid
+            created.append(tid)
     return created
 
 

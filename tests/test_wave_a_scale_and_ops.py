@@ -1894,4 +1894,181 @@ def test_wave_a12_toctou_launch_containment_pre_worktree_and_uniform_end_events(
         assert st.get_task(imp_ok["task_ids"][0])["spec"]["write"] is False
 
 
+def test_attempt_end_preserves_launch_evidence_if_final_parse_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verified_containment: None,
+) -> None:
+    import summon_core.proc as proc_mod
+    from summon_adapters.base import AuthStatus, ParsedTurn, TurnCommand, TurnRequest
+    from summon_core.contract import dispatch_verb
+
+    monkeypatch.setattr("summon_core.runner.probe_cli_version_cached", lambda _c: None)
+    monkeypatch.setattr("summon_core.contract.probe_cli_default_model", lambda _c, _h: {"model": None})
+
+    class _ParseBoomStub:
+        name = "claude"
+        supports_read_only = True
+        isolation_level = "verified"
+        home_env_var = "CLAUDE_CONFIG_DIR"
+        steer_mode = "none"
+        def build_command(self, req: TurnRequest) -> TurnCommand:
+            return TurnCommand(argv=[sys.executable, "-c", "print('OK')"])
+        def parse_output(self, stdout: str, stderr: str, exit_code: int) -> ParsedTurn:
+            raise ValueError("synthetic parse boom")
+        def probe_auth(self, account_home=None): return AuthStatus("authenticated", "ok")
+        def probe_quota(self, account_home=None): return []
+
+    repo = tmp_path / "r_a13"
+    repo.mkdir()
+    sr = repo / ".summon"
+    with open_store(sr) as st:
+        st.upsert_account("a1", "claude", "default:claude", slots=1, auth="authenticated")
+
+    # Case 1: required scope / contained launch with verified stop
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("summon_core.runner.get_adapter", lambda _n: _ParseBoomStub())
+        r1 = dispatch_verb(
+            "run",
+            {"prompt": "p", "cwd": str(repo), "cli": "claude", "account": "a1", "resumable": True},
+            state_root=sr,
+        )
+    assert r1["ok"] is False and r1["state"] == "failed" and r1["reason"] == "parse_failed"
+    with open_store(sr) as st:
+        t1 = int(r1["task"])
+        a1 = st.query_one("SELECT pid, ended, error FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1", (t1,))
+        assert a1 is not None and a1["pid"] is not None and a1["ended"] is not None and a1["error"] == "parse_failed"
+        evs1 = st.query("SELECT data_json FROM event WHERE task = ? AND kind = 'attempt.end' ORDER BY seq ASC", (t1,))
+        assert len(evs1) == 1
+        d1 = json.loads(evs1[0]["data_json"])
+        assert d1["spawned"] is True and d1["cleanup_verified"] is True
+        assert d1["contained"] is True and d1["uncontained_fallback"] is False
+        assert d1["ok"] is False and d1["phase"] == "failed" and d1["error"] == "parse_failed"
+        assert int(st.query_one("SELECT COUNT(*) AS c FROM lease")["c"]) == 0
+
+    # Case 2: plain read-only fallback without a session and unverified stop
+    real_spawn = proc_mod.spawn_contained
+    def _spawn_uncont(*a, **k):
+        cp = real_spawn(*a, **k)
+        cp.contained = False
+        cp.scope_unit = None
+        return cp
+    def _stop_uncont(cp, grace_s=1.0):
+        try:
+            cp.proc.wait(timeout=3.0)
+        except Exception:
+            cp.proc.kill()
+            cp.proc.wait(timeout=3.0)
+        return False
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("summon_core.runner.get_adapter", lambda _n: _ParseBoomStub())
+        mp.setattr("summon_core.runner.spawn_contained", _spawn_uncont)
+        mp.setattr("summon_core.runner.stop_tree", _stop_uncont)
+        r2 = dispatch_verb(
+            "run",
+            {"prompt": "p", "cwd": str(repo), "cli": "claude", "account": "a1"},
+            state_root=sr,
+        )
+    assert r2["ok"] is False and r2["state"] == "failed" and r2["reason"] == "parse_failed"
+    assert r2["cleanup_verified"] is False and r2["contained"] is False and r2["uncontained_fallback"] is True
+    with open_store(sr) as st:
+        t2 = int(r2["task"])
+        a2 = st.query_one("SELECT pid, ended, error FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1", (t2,))
+        assert a2 is not None and a2["pid"] is not None and a2["ended"] is not None and a2["error"] == "parse_failed"
+        evs2 = st.query("SELECT data_json FROM event WHERE task = ? AND kind = 'attempt.end' ORDER BY seq ASC", (t2,))
+        assert len(evs2) == 1
+        d2 = json.loads(evs2[0]["data_json"])
+        assert d2["spawned"] is True and d2["cleanup_verified"] is False
+        assert d2["contained"] is False and d2["uncontained_fallback"] is True
+        assert d2["ok"] is False and d2["phase"] == "failed" and d2["error"] == "parse_failed"
+        assert int(st.query_one("SELECT COUNT(*) AS c FROM lease")["c"]) == 0
+
+
+def test_wave_a13_import_validates_dependencies_and_rolls_back_atomically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from summon_core.contract import dispatch_verb, import_wave_jsonl
+    from summon_core.store import Store
+
+    repo = tmp_path / "r_imp"
+    repo.mkdir()
+    sr = repo / ".summon"
+    with open_store(sr) as st:
+        existing_tid = st.add_task({"title": "existing", "prompt": "p", "cwd": str(repo)})
+
+    bad_cases = [
+        ("unknown_after_key", [
+            json.dumps({"id": "a1", "title": "first", "prompt": "p"}),
+            json.dumps({"id": "a2", "title": "second", "prompt": "p", "after": ["missing"]}),
+        ], "row 2"),
+        ("unknown_after_num", [
+            json.dumps({"id": "a1", "title": "first", "prompt": "p"}),
+            json.dumps({"id": "a2", "title": "second", "prompt": "p", "after": [99999]}),
+        ], "row 2"),
+        ("unknown_parent", [
+            json.dumps({"id": "a1", "title": "first", "prompt": "p"}),
+            json.dumps({"id": "a2", "title": "second", "prompt": "p", "parent": "missing"}),
+        ], "row 2"),
+        ("unknown_not_vendor_of", [
+            json.dumps({"id": "a1", "title": "first", "prompt": "p"}),
+            json.dumps({"id": "a2", "title": "second", "prompt": "p", "not_vendor_of": "missing"}),
+        ], "row 2"),
+        ("self_ref", [
+            json.dumps({"id": "a1", "title": "first", "prompt": "p", "after": ["a1"]}),
+        ], "row 1"),
+        ("bad_json", [
+            json.dumps({"id": "a1", "title": "first", "prompt": "p"}),
+            "{not-valid-json",
+        ], "row 2"),
+    ]
+    for name, lines, expect_row in bad_cases:
+        with open_store(sr) as st:
+            t_before = int(st.query_one("SELECT COUNT(*) AS c FROM task")["c"])
+            e_before = int(st.query_one("SELECT COUNT(*) AS c FROM event WHERE kind = 'task.add'")["c"])
+        fp = tmp_path / f"{name}.jsonl"
+        fp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        res = dispatch_verb("task", {"action": "import", "title": str(fp), "cwd": str(repo)}, state_root=sr)
+        assert res["ok"] is False and res["reason"] == "invalid_argument_type", (name, res)
+        assert expect_row in res["summary"], (name, res)
+        with open_store(sr) as st:
+            assert int(st.query_one("SELECT COUNT(*) AS c FROM task")["c"]) == t_before, name
+            assert int(st.query_one("SELECT COUNT(*) AS c FROM event WHERE kind = 'task.add'")["c"]) == e_before, name
+
+    # Mid-batch DB failure MUST roll back row 1
+    mid_fp = tmp_path / "mid_fail.jsonl"
+    mid_fp.write_text("\n".join([
+        json.dumps({"id": "m1", "title": "first", "prompt": "p"}),
+        json.dumps({"id": "m2", "title": "second", "prompt": "p", "after": ["m1"]}),
+    ]) + "\n", encoding="utf-8")
+    real_add = Store.add_task
+    calls = {"n": 0}
+    def _boom_on_second(self, *a, **k):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("injected batch failure")
+        return real_add(self, *a, **k)
+    with open_store(sr) as st:
+        t_before = int(st.query_one("SELECT COUNT(*) AS c FROM task")["c"])
+        e_before = int(st.query_one("SELECT COUNT(*) AS c FROM event WHERE kind = 'task.add'")["c"])
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(Store, "add_task", _boom_on_second)
+            with pytest.raises(RuntimeError, match="injected batch failure"):
+                import_wave_jsonl(st, mid_fp, repo)
+        assert int(st.query_one("SELECT COUNT(*) AS c FROM task")["c"]) == t_before
+        assert int(st.query_one("SELECT COUNT(*) AS c FROM event WHERE kind = 'task.add'")["c"]) == e_before
+
+    # Valid DAG referencing both an earlier batch key and an existing DB task ID succeeds
+    ok_fp = tmp_path / "ok_dag.jsonl"
+    ok_fp.write_text("\n".join([
+        json.dumps({"id": "b1", "title": "build", "prompt": "p", "after": [existing_tid]}),
+        json.dumps({"id": "r1", "title": "review", "prompt": "p", "role": "review", "after": ["b1"], "not_vendor_of": "b1"}),
+    ]) + "\n", encoding="utf-8")
+    res_ok = dispatch_verb("task", {"action": "import", "title": str(ok_fp), "cwd": str(repo)}, state_root=sr)
+    assert res_ok["ok"] is True and len(res_ok["task_ids"]) == 2
+    with open_store(sr) as st:
+        b1_id, r1_id = res_ok["task_ids"]
+        assert st.get_task(b1_id)["after"] == [existing_tid]
+        r1 = st.get_task(r1_id)
+        assert r1["after"] == [b1_id] and r1["spec"]["not_vendor_of"] == b1_id
+
+
 

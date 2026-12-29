@@ -901,70 +901,93 @@ def run_attempt(
 
     stdout_txt = out_chunks.getvalue().decode("utf-8", errors="replace")
     stderr_txt = err_chunks.getvalue().decode("utf-8", errors="replace")
-    parsed = adapter.parse_output(stdout_txt, stderr_txt, exit_code)
-    if cp_spawned and not tree_stopped:
-        cv2, fb2 = _cleanup_policy(extra_session=bool(parsed.session_id))
-        if (cv2 is False) and not fb2:
-            if parsed.session_id:
-                acquire_lease(store, f"session:{adapter.name}:{parsed.session_id}", int(attempt_id))
-            _pin_attempt_leases_indeterminate(store, task_id, int(attempt_id), "uncontained launch with session")
-            err_k = parsed.error_kind or "cleanup_unverified"
+    try:
+        parsed = adapter.parse_output(stdout_txt, stderr_txt, exit_code)
+        if cp_spawned and not tree_stopped:
+            cv2, fb2 = _cleanup_policy(extra_session=bool(parsed.session_id))
+            if (cv2 is False) and not fb2:
+                if parsed.session_id:
+                    acquire_lease(store, f"session:{adapter.name}:{parsed.session_id}", int(attempt_id))
+                _pin_attempt_leases_indeterminate(store, task_id, int(attempt_id), "uncontained launch with session")
+                err_k = parsed.error_kind or "cleanup_unverified"
+                _finalize_attempt(
+                    store, task_id, int(attempt_id), account["alias"],
+                    ok=False, served_model=parsed.served_model, served_vendor=parsed.served_vendor,
+                    proof=parsed.proof, error_kind=err_k,
+                    summary=parsed.summary or "uncontained launch with session; leases pinned indeterminate",
+                    exit_code=exit_code, usage=parsed.usage, session_id=parsed.session_id or live_session_id,
+                    effort_served=parsed.effort_served, rate_limits=parsed.rate_limits or observed_rates,
+                    cred_exp_ms=parsed.credential_expires_at_ms or observed_cred_exp,
+                    cli_name=account["cli"], spawned=True, cleanup_verified=False,
+                    contained=tree_contained, uncontained_fallback=False,
+                )
+                return {
+                    "ok": False, "attempt_id": attempt_id, "exit_code": exit_code,
+                    "error_kind": err_k,
+                    "summary": parsed.summary or "uncontained launch with session; leases pinned indeterminate",
+                    "served_model": parsed.served_model, "served_vendor": parsed.served_vendor,
+                    "proof": parsed.proof, "usage": parsed.usage, "log_path": str(log_path),
+                    "session_id": parsed.session_id or live_session_id, "effort_served": parsed.effort_served,
+                    "steer_mode": steer_mode, "spawned": True, "cleanup_verified": False,
+                    "contained": tree_contained, "uncontained_fallback": False,
+                }
+            cleanup_verified, uncontained_fallback = cv2, fb2
+        if canon_sid and parsed.session_id and parsed.session_id != canon_sid:
             _finalize_attempt(
                 store, task_id, int(attempt_id), account["alias"],
                 ok=False, served_model=parsed.served_model, served_vendor=parsed.served_vendor,
-                proof=parsed.proof, error_kind=err_k,
-                summary=parsed.summary or "uncontained launch with session; leases pinned indeterminate",
-                exit_code=exit_code, usage=parsed.usage, session_id=parsed.session_id or live_session_id,
-                effort_served=parsed.effort_served, rate_limits=parsed.rate_limits or observed_rates,
-                cred_exp_ms=parsed.credential_expires_at_ms or observed_cred_exp,
-                cli_name=account["cli"], spawned=True, cleanup_verified=False,
-                contained=tree_contained, uncontained_fallback=False,
+                proof=parsed.proof, error_kind="resume_session_mismatch",
+                summary=f"resume mismatch: asked={canon_sid!r} got={parsed.session_id!r}",
+                exit_code=exit_code, usage=parsed.usage, session_id=parsed.session_id, cli_name=account["cli"],
+                spawned=cp_spawned, cleanup_verified=cleanup_verified,
+                contained=(tree_contained if cp_spawned else False), uncontained_fallback=uncontained_fallback,
             )
-            return {
-                "ok": False, "attempt_id": attempt_id, "exit_code": exit_code,
-                "error_kind": err_k,
-                "summary": parsed.summary or "uncontained launch with session; leases pinned indeterminate",
-                "served_model": parsed.served_model, "served_vendor": parsed.served_vendor,
-                "proof": parsed.proof, "usage": parsed.usage, "log_path": str(log_path),
-                "session_id": parsed.session_id or live_session_id, "effort_served": parsed.effort_served,
-                "steer_mode": steer_mode, "spawned": True, "cleanup_verified": False,
-                "contained": tree_contained, "uncontained_fallback": False,
-            }
-        cleanup_verified, uncontained_fallback = cv2, fb2
-    if canon_sid and parsed.session_id and parsed.session_id != canon_sid:
+            return {"ok": False, "attempt_id": attempt_id, "exit_code": exit_code, "error_kind": "resume_session_mismatch",
+                    "summary": f"resume mismatch: asked={canon_sid!r} got={parsed.session_id!r}",
+                    "log_path": str(log_path), "served_model": parsed.served_model,
+                    "served_vendor": parsed.served_vendor, "proof": parsed.proof,
+                    "session_id": parsed.session_id, "steer_mode": steer_mode,
+                    "spawned": cp_spawned, "cleanup_verified": cleanup_verified,
+                    "contained": (tree_contained if cp_spawned else False),
+                    "uncontained_fallback": uncontained_fallback}
         _finalize_attempt(
             store, task_id, int(attempt_id), account["alias"],
-            ok=False, served_model=parsed.served_model, served_vendor=parsed.served_vendor,
-            proof=parsed.proof, error_kind="resume_session_mismatch",
-            summary=f"resume mismatch: asked={canon_sid!r} got={parsed.session_id!r}",
-            exit_code=exit_code, usage=parsed.usage, session_id=parsed.session_id, cli_name=account["cli"],
+            ok=parsed.ok, served_model=parsed.served_model, served_vendor=parsed.served_vendor,
+            proof=parsed.proof, error_kind=parsed.error_kind, summary=parsed.summary,
+            exit_code=exit_code, usage=parsed.usage, session_id=parsed.session_id or live_session_id,
+            effort_served=parsed.effort_served, rate_limits=parsed.rate_limits or observed_rates,
+            cred_exp_ms=parsed.credential_expires_at_ms or observed_cred_exp, cli_name=account["cli"],
             spawned=cp_spawned, cleanup_verified=cleanup_verified,
             contained=(tree_contained if cp_spawned else False), uncontained_fallback=uncontained_fallback,
         )
-        return {"ok": False, "attempt_id": attempt_id, "exit_code": exit_code, "error_kind": "resume_session_mismatch",
-                "summary": f"resume mismatch: asked={canon_sid!r} got={parsed.session_id!r}",
-                "log_path": str(log_path), "served_model": parsed.served_model,
-                "served_vendor": parsed.served_vendor, "proof": parsed.proof,
-                "session_id": parsed.session_id, "steer_mode": steer_mode,
-                "spawned": cp_spawned, "cleanup_verified": cleanup_verified,
-                "contained": (tree_contained if cp_spawned else False),
-                "uncontained_fallback": uncontained_fallback}
-    _finalize_attempt(
-        store, task_id, int(attempt_id), account["alias"],
-        ok=parsed.ok, served_model=parsed.served_model, served_vendor=parsed.served_vendor,
-        proof=parsed.proof, error_kind=parsed.error_kind, summary=parsed.summary,
-        exit_code=exit_code, usage=parsed.usage, session_id=parsed.session_id or live_session_id,
-        effort_served=parsed.effort_served, rate_limits=parsed.rate_limits or observed_rates,
-        cred_exp_ms=parsed.credential_expires_at_ms or observed_cred_exp, cli_name=account["cli"],
-        spawned=cp_spawned, cleanup_verified=cleanup_verified,
-        contained=(tree_contained if cp_spawned else False), uncontained_fallback=uncontained_fallback,
-    )
-    return {
-        "ok": parsed.ok, "attempt_id": attempt_id, "exit_code": exit_code,
-        "error_kind": parsed.error_kind, "summary": parsed.summary, "full_text": parsed.text,
-        "served_model": parsed.served_model, "served_vendor": parsed.served_vendor,
-        "proof": parsed.proof, "usage": parsed.usage, "log_path": str(log_path),
-        "session_id": parsed.session_id or live_session_id, "effort_served": parsed.effort_served,
-        "steer_mode": steer_mode, "spawned": cp_spawned, "cleanup_verified": cleanup_verified,
-        "contained": (tree_contained if cp_spawned else False), "uncontained_fallback": uncontained_fallback,
-    }
+        return {
+            "ok": parsed.ok, "attempt_id": attempt_id, "exit_code": exit_code,
+            "error_kind": parsed.error_kind, "summary": parsed.summary, "full_text": parsed.text,
+            "served_model": parsed.served_model, "served_vendor": parsed.served_vendor,
+            "proof": parsed.proof, "usage": parsed.usage, "log_path": str(log_path),
+            "session_id": parsed.session_id or live_session_id, "effort_served": parsed.effort_served,
+            "steer_mode": steer_mode, "spawned": cp_spawned, "cleanup_verified": cleanup_verified,
+            "contained": (tree_contained if cp_spawned else False), "uncontained_fallback": uncontained_fallback,
+        }
+    except Exception as exc:
+        parse_err = f"parse_failed: {str(exc)[:180]}"
+        ar_chk = store.query_one("SELECT ended FROM attempt WHERE id = ?", (int(attempt_id),))
+        if ar_chk is None or ar_chk["ended"] is None:
+            _finalize_attempt(
+                store, task_id, int(attempt_id), account["alias"],
+                ok=False, served_model=first_model_seen, served_vendor=None,
+                proof="reported" if first_model_seen else "absent",
+                error_kind="parse_failed", summary=parse_err, exit_code=exit_code, usage={},
+                session_id=live_session_id, rate_limits=observed_rates, cred_exp_ms=observed_cred_exp,
+                cli_name=account["cli"], spawned=cp_spawned, cleanup_verified=cleanup_verified,
+                contained=(tree_contained if cp_spawned else False), uncontained_fallback=uncontained_fallback,
+            )
+        return {
+            "ok": False, "attempt_id": attempt_id, "exit_code": exit_code,
+            "error_kind": "parse_failed", "summary": parse_err, "log_path": str(log_path),
+            "served_model": first_model_seen, "served_vendor": None,
+            "proof": "reported" if first_model_seen else "absent",
+            "session_id": live_session_id, "steer_mode": steer_mode,
+            "spawned": cp_spawned, "cleanup_verified": cleanup_verified,
+            "contained": (tree_contained if cp_spawned else False), "uncontained_fallback": uncontained_fallback,
+        }
