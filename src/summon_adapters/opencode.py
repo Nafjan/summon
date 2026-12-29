@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,24 @@ from summon_adapters.base import (
     validate_selector,
 )
 from summon_core.proc import run_flags
+
+
+def _standalone(exe: str) -> bool:
+    try:
+        stat = os.stat(exe)
+        return _supports_standalone(exe, stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return False
+
+
+@lru_cache(maxsize=16)
+def _supports_standalone(exe: str, mtime_ns: int, size: int) -> bool:
+    """OpenCode 2 replaces --pure/--dir and --variant with a private server and #variant."""
+    try:
+        proc = subprocess.run([exe, "run", "--help"], capture_output=True, timeout=6, **run_flags())
+    except subprocess.TimeoutExpired:
+        return False
+    return b"--standalone" in proc.stdout + proc.stderr and b"--pure" not in proc.stdout + proc.stderr
 
 
 def _permission_json(permission: str) -> str:
@@ -49,7 +68,13 @@ class OpenCodeAdapter:
         model = validate_selector(req.model, "model")
         effort = validate_selector(req.effort, "effort")
         sid = validate_resume_ref(req.resume_ref)
-        argv = [exe, "run", "--format", "json", "--pure", "--dir", req.cwd]
+        standalone = _standalone(exe)
+        argv = [exe, "run", "--format", "json"]
+        argv.extend(["--standalone"] if standalone else ["--pure", "--dir", req.cwd])
+        if standalone and effort:
+            if not model:
+                raise ValueError("OpenCode standalone requires a model to select a variant")
+            model, effort = f"{model}#{effort}", None
         if sid:
             argv.extend(["-s", sid])
         if model:
@@ -89,6 +114,9 @@ class OpenCodeAdapter:
         model = str(model).strip() if isinstance(model, str) and model.strip() else None
         if ev.get("type") == "error":
             return StreamEvent("error", session_id=sid, model=model, is_error=True, error_kind="provider_error")
+        if part.get("type") == "step-finish" and part.get("reason") == "stop":
+            return StreamEvent("result", session_id=sid, model=model,
+                               usage=part["tokens"] if isinstance(part.get("tokens"), dict) else {})
         if part.get("type") == "text" and isinstance(part.get("text"), str):
             return StreamEvent("text", session_id=sid, model=model, text=part["text"])
         if sid or model:
@@ -102,6 +130,7 @@ class OpenCodeAdapter:
         proof = "absent"
         usage: dict[str, Any] = {}
         is_err = exit_code != 0
+        complete = False
 
         for line in stdout.splitlines():
             s = line.strip()
@@ -116,6 +145,8 @@ class OpenCodeAdapter:
             if not sid and isinstance(ev.get("sessionID"), str) and ev["sessionID"]:
                 sid = ev["sessionID"]
             part = ev.get("part") if isinstance(ev.get("part"), dict) else ev
+            if part.get("type") in ("step-start", "text", "tool", "step-finish"):
+                complete = part["type"] == "step-finish" and part.get("reason") == "stop"
             if part.get("type") == "text" and isinstance(part.get("text"), str):
                 text_parts.append(part["text"])
             for key in ("model", "modelID"):
@@ -128,18 +159,20 @@ class OpenCodeAdapter:
             if ev.get("type") == "error":
                 is_err = True
 
-        full_text = "".join(text_parts).strip() or stdout.strip() or stderr.strip()
+        full_text = "".join(text_parts).strip()
         err_kind = None
         if is_err:
-            low = f"{full_text}\n{stderr}".lower()
+            low = f"{stdout}\n{stderr}".lower()
             if "auth" in low or "api key" in low or "401" in low:
                 err_kind = "auth_expired"
             elif "429" in low or "rate limit" in low or "quota" in low:
                 err_kind = "rate_limited"
             else:
                 err_kind = "provider_error"
+        elif not complete:
+            err_kind = "no_result_event"
         return ParsedTurn(
-            ok=not is_err, text=full_text, summary=truncate_summary(full_text),
+            ok=err_kind is None, text=full_text, summary=truncate_summary(full_text or stderr or err_kind or ""),
             served_model=served_model, served_vendor=canonical_vendor(served_model),
             proof=proof, error_kind=err_kind, usage=usage, session_id=sid,
         )
@@ -156,7 +189,7 @@ class OpenCodeAdapter:
             env["XDG_STATE_HOME"] = str(base / "state")
         try:
             p = subprocess.run(
-                [exe, "auth", "list", "--pure"], capture_output=True, text=True,
+                [exe, "auth", "list", "--standalone" if _standalone(exe) else "--pure"], capture_output=True, text=True,
                 encoding="utf-8", errors="replace", timeout=10, env=env, **run_flags(),
             )
             low = p.stdout.lower()

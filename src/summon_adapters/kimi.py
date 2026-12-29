@@ -1,4 +1,4 @@
-"""Kimi Code CLI adapter (`kimi -p --output-format stream-json`, KIMI_SHARE_DIR)."""
+"""Kimi Code CLI adapter (`kimi -p --output-format stream-json`, KIMI_CODE_HOME)."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ class KimiAdapter:
     name = "kimi"
     supports_read_only = False  # --plan is advisory, not an OS-enforced sandbox
     isolation_level = "experimental"
-    home_env_var = "KIMI_SHARE_DIR"
+    home_env_var = "KIMI_CODE_HOME"
     steer_mode = "stop_resume"
 
     def build_command(self, req: TurnRequest) -> TurnCommand:
@@ -39,16 +39,13 @@ class KimiAdapter:
         argv = [exe, "--output-format", "stream-json"]
         if sid:
             argv.extend(["-S", sid])
-        if req.permission == "write":
-            argv.append("-y")
-        elif req.permission == "full":
-            argv.append("--auto")
+        if req.permission not in ("write", "full"):
+            raise ValueError(f"unsupported kimi permission tier: {req.permission!r}")
         if model:
             argv.extend(["-m", model])
-        # Kimi accepts `-p -` or stdin; keep prompt off argv
-        argv.extend(["-p", "-"])
-        env: dict[str, str | None] = {}
-        env[self.home_env_var] = req.account_home if req.account_home else None
+        # Prompt mode rejects --yolo and --auto. A bare dash is a literal prompt.
+        argv.extend(["-p", "--stdin"])
+        env = {self.home_env_var: req.account_home or None, "KIMI_SHARE_DIR": req.account_home or None}
         return TurnCommand(argv=argv, env=env, stdin_text=req.prompt)
 
     def parse_event(self, line: str) -> StreamEvent | None:
@@ -63,10 +60,15 @@ class KimiAdapter:
             return None
         sid = str(ev["session_id"]) if isinstance(ev.get("session_id"), str) and ev["session_id"] else None
         model = ev.get("model").strip() if isinstance(ev.get("model"), str) and ev["model"].strip() else None
-        if ev.get("is_error") or ev.get("type") == "error":
+        if ev.get("is_error") or ev.get("type") == "error" or str(ev.get("status", "")).lower() in ("error", "failed", "interrupted"):
             return StreamEvent("error", session_id=sid, model=model, is_error=True, error_kind="provider_error")
+        if ev.get("role") == "assistant" and isinstance(ev.get("content"), str):
+            return StreamEvent("text", session_id=sid, model=model, text=ev["content"])
+        if ev.get("type") == "session.resume_hint" and sid:
+            return StreamEvent("result", session_id=sid, model=model)
         if isinstance(ev.get("result"), str):
-            return StreamEvent("result", session_id=sid, model=model, text=ev["result"])
+            return StreamEvent("result", session_id=sid, model=model, text=ev["result"],
+                               usage=ev["usage"] if isinstance(ev.get("usage"), dict) else {})
         if isinstance(ev.get("text"), str):
             return StreamEvent("text", session_id=sid, model=model, text=ev["text"])
         if sid or model:
@@ -75,50 +77,42 @@ class KimiAdapter:
 
     def parse_output(self, stdout: str, stderr: str, exit_code: int) -> ParsedTurn:
         parts: list[str] = []
-        served_model: str | None = None
-        sid: str | None = None
-        proof = "absent"
+        served_model = sid = None
         usage: dict[str, Any] = {}
         is_err = exit_code != 0
-
+        complete = False
         for line in stdout.splitlines():
-            s = line.strip()
-            if not s.startswith("{"):
+            event = self.parse_event(line)
+            if event is None:
                 continue
-            try:
-                ev = json.loads(s)
-            except ValueError:
-                continue
-            if not isinstance(ev, dict):
-                continue
-            if isinstance(ev.get("session_id"), str) and ev["session_id"]:
-                sid = ev["session_id"]
-            if isinstance(ev.get("model"), str) and ev["model"].strip():
-                served_model = ev["model"].strip()
-                proof = "reported"
-            if isinstance(ev.get("text"), str):
-                parts.append(ev["text"])
-            elif isinstance(ev.get("result"), str):
-                parts = [ev["result"]]
-            if isinstance(ev.get("usage"), dict):
-                usage = ev["usage"]
-            if ev.get("is_error") or ev.get("type") == "error":
-                is_err = True
-
-        full_text = "".join(parts).strip() or stdout.strip() or stderr.strip()
+            sid = event.session_id or sid
+            served_model = event.model or served_model
+            is_err |= event.is_error
+            if event.kind == "text":
+                parts.append(event.text or "")
+                complete = False
+            elif event.kind == "result":
+                if event.text is not None:
+                    parts = [event.text]
+                complete = True
+            if event.usage:
+                usage = event.usage
+        full_text = "".join(parts).strip()
         err_kind = None
         if is_err:
-            low = f"{full_text}\n{stderr}".lower()
+            low = f"{stdout}\n{stderr}".lower()
             if "login" in low or "auth" in low or "401" in low:
                 err_kind = "auth_expired"
             elif "429" in low or "quota" in low or "rate limit" in low:
                 err_kind = "rate_limited"
             else:
                 err_kind = "provider_error"
+        elif not complete or not full_text:
+            err_kind = "no_result_event"
         return ParsedTurn(
-            ok=not is_err, text=full_text, summary=truncate_summary(full_text),
+            ok=err_kind is None, text=full_text, summary=truncate_summary(full_text or stderr or err_kind or ""),
             served_model=served_model, served_vendor=canonical_vendor(served_model),
-            proof=proof, error_kind=err_kind, usage=usage, session_id=sid,
+            proof="reported" if served_model else "absent", error_kind=err_kind, usage=usage, session_id=sid,
         )
 
     def probe_auth(self, account_home: str | None = None) -> AuthStatus:

@@ -20,6 +20,13 @@ _AUTH_ERR = ("failed to authenticate", "login reached its time limit", "not logg
 _BAD_SUBTYPES = frozenset({"error_during_execution", "interrupted", "error_max_turns", "error_max_budget_usd"})
 
 
+def _failed(ev: dict[str, Any]) -> bool:
+    reason = str(ev.get("terminal_reason") or "").lower()
+    return bool(ev.get("is_error")) or str(ev.get("subtype")) in _BAD_SUBTYPES or reason in {
+        "interrupted", "sigint", "error", "cancelled", "canceled", "failed",
+    }
+
+
 def _classify_error(text: str) -> str | None:
     low = text.lower()
     if any(s in low for s in _AUTH_ERR):
@@ -37,10 +44,10 @@ def _extract_model_usage(model_usage: dict[str, Any]) -> tuple[str | None, str]:
     if len(model_usage) == 1:
         k, info = next(iter(model_usage.items()))
         return (str(info.get("canonicalModel") or k) if isinstance(info, dict) else str(k)), "reported"
-    vendors = {canonical_vendor(str(i.get("canonicalModel") or k) if isinstance(i, dict) else str(k)) for k, i in model_usage.items()}
+    # Selecting one model by token count is an inference even within one vendor.
     best = max(model_usage.items(), key=lambda kv: int((kv[1] or {}).get("outputTokens", 0)) if isinstance(kv[1], dict) else 0)
     served = str(best[1].get("canonicalModel") or best[0]) if isinstance(best[1], dict) else str(best[0])
-    return served, ("reported" if len(vendors) == 1 and None not in vendors else "inferred")
+    return served, "inferred"
 
 
 def _parse_rate_limit(ev: dict[str, Any]) -> list[QuotaWindow]:
@@ -122,7 +129,7 @@ class ClaudeAdapter:
         if etype == "system" and ev.get("subtype") == "init":
             return StreamEvent("init", session_id=sid, model=ev.get("model"), effort=ev.get("effort"), credential_expires_at_ms=cred_exp)
         if etype == "rate_limit_event":
-            return StreamEvent("rate_limit", session_id=sid, rate_limits=_parse_rate_limit(ev))
+            return StreamEvent("rate_limit", session_id=sid, rate_limits=_parse_rate_limit(ev), credential_expires_at_ms=cred_exp)
         if etype == "control_response":
             return StreamEvent("control_ack", session_id=sid, subtype=str((ev.get("response") or {}).get("subtype") or ""))
         if etype == "assistant" and isinstance(ev.get("message"), dict) and not ev.get("parent_tool_use_id"):
@@ -139,13 +146,13 @@ class ClaudeAdapter:
                 return StreamEvent("tool_end", session_id=sid)
         if etype == "result":
             sub = str(ev.get("subtype") or "")
-            is_err = bool(ev.get("is_error")) or (sub in _BAD_SUBTYPES)
+            is_err = _failed(ev)
             usage = dict(ev["usage"]) if isinstance(ev.get("usage"), dict) else {}
             if "total_cost_usd" in ev:
                 usage["cost_usd"] = ev["total_cost_usd"]
             served, _ = _extract_model_usage(ev.get("modelUsage") if isinstance(ev.get("modelUsage"), dict) else {})
             return StreamEvent("result", session_id=sid, model=served, text=str(ev.get("result") or ""),
-                               is_error=is_err, error_kind=(_classify_error(str(ev.get("result") or "")) or sub or "provider_error") if is_err else None,
+                               is_error=is_err, error_kind=(_classify_error(str(ev.get("result") or "")) or ev.get("terminal_reason") or sub or "provider_error") if is_err else None,
                                subtype=sub, usage=usage, credential_expires_at_ms=cred_exp)
         return StreamEvent("other", session_id=sid, model=ev.get("model") if isinstance(ev.get("model"), str) else None)
 
@@ -185,7 +192,7 @@ class ClaudeAdapter:
         if result_obj is not None:
             text = "\n".join(t for t in result_texts if t).strip() if len(result_texts) > 1 else str(result_obj.get("result") or "")
             sub = str(result_obj.get("subtype") or "")
-            is_err = bool(result_obj.get("is_error")) or (sub in _BAD_SUBTYPES) or exit_code != 0
+            is_err = _failed(result_obj) or exit_code != 0
             usage = dict(result_obj["usage"]) if isinstance(result_obj.get("usage"), dict) else {}
             if "total_cost_usd" in result_obj:
                 usage["cost_usd"] = result_obj["total_cost_usd"]
