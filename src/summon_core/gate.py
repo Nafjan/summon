@@ -408,9 +408,13 @@ def merge_gate(
             git_cp.proc.stdin.flush()
             out_b, err_b = git_cp.proc.communicate(timeout=120)
             rc = int(git_cp.proc.returncode or 0)
+            git_contained = bool(git_cp.contained)
             git_stopped = bool(stop_tree(git_cp, grace_s=1.0))
+            git_exited = (git_cp.proc.poll() is not None)
             close_job(git_cp)
             git_cp = None
+            if not git_stopped and not git_contained and git_exited and rc == 0 and _ref_outcome(repo_cwd, ref_name, new_sha) == "committed":
+                git_stopped = True
             if rc != 0:
                 msg = (err_b or out_b or b"").decode("utf-8", errors="replace").strip()
                 prefix = "fast-forward failed" if checked == target_branch else "atomic update-ref failed (target moved)"

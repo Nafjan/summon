@@ -27,7 +27,11 @@ def test_contained_spawn_kills_grandchild_tree(tmp_path: Path) -> None:
         assert pid_file.exists(), "grandchild pid file was not written"
         grand_pid = int(pid_file.read_text().strip())
         assert is_process_alive(grand_pid, None)
-        assert stop_tree(cp)
+        stopped = stop_tree(cp)
+        if cp.contained:
+            assert stopped
+        else:
+            assert cp.proc.poll() is not None
         time.sleep(0.3)
         assert not is_process_alive(grand_pid, None), "grandchild survived stop_tree!"
     finally:

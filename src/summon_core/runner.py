@@ -317,6 +317,7 @@ def _finalize_attempt(
     session_id: str | None = None, effort_served: str | None = None,
     rate_limits: list[Any] | None = None, cred_exp_ms: int | None = None,
     phase: str | None = None, cli_name: str | None = None,
+    cleanup_verified: bool = True,
 ) -> None:
     if error_kind == "auth_expired":
         with store.tx() as conn:
@@ -334,9 +335,12 @@ def _finalize_attempt(
                 dur = max(10.0, min(3600.0, ((int(rst) - now_ms()) / 1000.0) if rst else 60.0))
                 add_cooldown(store, account_alias, f"rate_limit rejected ({wd.get('kind')})", duration_s=dur)
                 break
-    final_phase = phase or ("checked" if ok else ("cancelled" if error_kind == "cancelled_by_operator" else (
-        "interrupted" if error_kind == "interrupted_by_operator" else "failed"
-    )))
+    if not cleanup_verified:
+        final_phase = "cleanup_unverified"
+    else:
+        final_phase = phase or ("checked" if ok else ("cancelled" if error_kind == "cancelled_by_operator" else (
+            "interrupted" if error_kind == "interrupted_by_operator" else "failed"
+        )))
     err_sig = normalize_error_sig(summary) if (not ok and error_kind) else None
     cli_ver = probe_cli_version_cached(cli_name) if cli_name else None
     with store.tx() as conn:
@@ -357,7 +361,8 @@ def _finalize_attempt(
         store.append_event(
             "attempt.end",
             {"attempt_id": attempt_id, "ok": ok, "served": served_model, "vendor": served_vendor,
-             "proof": proof, "error": error_kind, "error_sig": err_sig, "session_id": session_id, "phase": final_phase},
+             "proof": proof, "error": error_kind, "error_sig": err_sig, "session_id": session_id,
+             "phase": final_phase, "cleanup_verified": bool(cleanup_verified)},
             task_id=int(task_id), conn=conn,
         )
     if not ok and error_kind and cli_name:
@@ -492,9 +497,9 @@ def run_attempt(
                 summary=res.get("summary") or "", exit_code=int(res.get("exit_code") or 0),
                 usage=res.get("usage") or {}, session_id=res.get("session_id"), effort_served=res.get("effort_served"),
                 rate_limits=res.get("rate_limits"), cred_exp_ms=res.get("cred_exp_ms"),
-                cli_name=account["cli"],
+                cli_name=account["cli"], cleanup_verified=codex_cleanup_ok,
             )
-            return {**res, "steer_mode": steer_mode}
+            return {**res, "steer_mode": steer_mode, "cleanup_verified": codex_cleanup_ok}
         finally:
             if not codex_cleanup_ok:
                 _pin_attempt_leases_indeterminate(store, task_id, int(attempt_id), "codex stop_tree unverified")
@@ -532,8 +537,21 @@ def run_attempt(
     observed_cred_exp: int | None = None
     check_first_model = exact_model or verify_model_on_first_event
     exit_code = -1
+    cp_spawned = False
+    tree_contained = True
+    tree_stopped = True
+    leader_exited = True
     cleanup_verified = True
     has_structured_events = callable(getattr(adapter, "parse_event", None))
+
+    def _compute_cleanup_verified(extra_session: bool = False) -> bool:
+        if not cp_spawned or tree_stopped:
+            return True
+        has_excl = bool(
+            extra_session or wt_resource or session_locked or live_session_id or canon_sid
+            or store.query_one("SELECT 1 FROM lease WHERE holder = ?", (int(attempt_id),))
+        )
+        return bool(not tree_contained and leader_exited and not has_excl)
 
     def _flush_acks() -> None:
         while True:
@@ -566,6 +584,8 @@ def run_attempt(
         with store.tx() as conn:
             conn.execute("UPDATE attempt SET launch_state = 'spawning', scope_unit = ? WHERE id = ?", (unit_hint, attempt_id))
         cp = spawn_contained(cmd.argv, cwd=str(cwd), env=env, stdin_pipe=use_stdin, memory_limit_mb=memory_limit_mb, unit_hint=unit_hint)
+        cp_spawned = True
+        tree_contained = bool(cp.contained)
         with store.tx() as conn:
             cur = conn.execute(
                 "UPDATE attempt SET pid = ?, birth = ?, scope_unit = ?, launch_state = 'running' "
@@ -574,7 +594,8 @@ def run_attempt(
             )
             claimed = cur.rowcount == 1
         if not claimed:
-            cleanup_verified = bool(stop_tree(cp, grace_s=1.0))
+            tree_stopped = bool(stop_tree(cp, grace_s=1.0)) and tree_stopped
+            leader_exited = bool(cp.proc.poll() is not None) and leader_exited
             close_job(cp)
             cp = None
             immediate_abort = "launch_aborted_by_reconcile"
@@ -704,7 +725,8 @@ def run_attempt(
             time.sleep(0.05)
 
         if cp is not None:
-            cleanup_verified = bool(stop_tree(cp, grace_s=1.0))
+            tree_stopped = bool(stop_tree(cp, grace_s=1.0)) and tree_stopped
+            leader_exited = bool(cp.proc.poll() is not None) and leader_exited
             close_job(cp)
             saved_cp = cp
             cp = None
@@ -745,6 +767,12 @@ def run_attempt(
                 stdin_eof_sent = True
             t_in.join(timeout=1.0)
         _flush_acks()
+        if cp is not None:
+            tree_stopped = bool(stop_tree(cp, grace_s=1.0)) and tree_stopped
+            leader_exited = bool(cp.proc.poll() is not None) and leader_exited
+            close_job(cp)
+            cp = None
+        cleanup_verified = _compute_cleanup_verified()
         if immediate_abort is None and graceful_stop is None:
             immediate_abort = "spawn_failed"
             abort_summary = f"spawn_failed: {str(exc)[:180]}"
@@ -754,7 +782,7 @@ def run_attempt(
             error_kind=immediate_abort or graceful_stop or "spawn_failed",
             summary=abort_summary or str(exc)[:180], exit_code=-1, usage={},
             session_id=live_session_id, rate_limits=observed_rates, cred_exp_ms=observed_cred_exp,
-            cli_name=account["cli"],
+            cli_name=account["cli"], cleanup_verified=cleanup_verified,
         )
         raise
     finally:
@@ -763,7 +791,8 @@ def run_attempt(
             if not stdin_eof_sent:
                 write_q.put(None)
             if cp is not None:
-                cleanup_verified = bool(stop_tree(cp, grace_s=1.0)) and cleanup_verified
+                tree_stopped = bool(stop_tree(cp, grace_s=1.0)) and tree_stopped
+                leader_exited = bool(cp.proc.poll() is not None) and leader_exited
                 close_job(cp)
                 cp = None
             if log_fh is not None:
@@ -772,13 +801,14 @@ def run_attempt(
                 except OSError:
                     pass
         finally:
+            cleanup_verified = _compute_cleanup_verified()
             if not cleanup_verified:
                 _pin_attempt_leases_indeterminate(store, task_id, int(attempt_id), "stop_tree unverified")
             else:
                 _release_non_worktree_leases(store, int(attempt_id), release_worktree=release_worktree_lease, wt_resource=wt_resource)
 
     if not cleanup_verified:
-        immediate_abort = immediate_abort or "cleanup_unverified"
+        immediate_abort = immediate_abort or graceful_stop or "cleanup_unverified"
         abort_summary = abort_summary or "process tree termination unverified; leases pinned indeterminate"
     abort_reason = immediate_abort or graceful_stop
     if abort_reason is not None:
@@ -787,7 +817,7 @@ def run_attempt(
             ok=False, served_model=first_model_seen, served_vendor=None, proof="reported" if first_model_seen else "absent",
             error_kind=abort_reason, summary=abort_summary or abort_reason, exit_code=exit_code, usage={},
             session_id=live_session_id, rate_limits=observed_rates, cred_exp_ms=observed_cred_exp,
-            cli_name=account["cli"],
+            cli_name=account["cli"], cleanup_verified=cleanup_verified,
         )
         return {"ok": False, "attempt_id": attempt_id, "exit_code": exit_code, "error_kind": abort_reason,
                 "summary": abort_summary or abort_reason, "log_path": str(log_path),
@@ -797,6 +827,31 @@ def run_attempt(
     stdout_txt = out_chunks.getvalue().decode("utf-8", errors="replace")
     stderr_txt = err_chunks.getvalue().decode("utf-8", errors="replace")
     parsed = adapter.parse_output(stdout_txt, stderr_txt, exit_code)
+    if cp_spawned and not tree_stopped and not _compute_cleanup_verified(extra_session=bool(parsed.session_id)):
+        cleanup_verified = False
+        if parsed.session_id:
+            acquire_lease(store, f"session:{adapter.name}:{parsed.session_id}", int(attempt_id))
+        _pin_attempt_leases_indeterminate(store, task_id, int(attempt_id), "uncontained launch with session")
+        err_k = parsed.error_kind or "cleanup_unverified"
+        _finalize_attempt(
+            store, task_id, int(attempt_id), account["alias"],
+            ok=False, served_model=parsed.served_model, served_vendor=parsed.served_vendor,
+            proof=parsed.proof, error_kind=err_k,
+            summary=parsed.summary or "uncontained launch with session; leases pinned indeterminate",
+            exit_code=exit_code, usage=parsed.usage, session_id=parsed.session_id or live_session_id,
+            effort_served=parsed.effort_served, rate_limits=parsed.rate_limits or observed_rates,
+            cred_exp_ms=parsed.credential_expires_at_ms or observed_cred_exp,
+            cli_name=account["cli"], cleanup_verified=False,
+        )
+        return {
+            "ok": False, "attempt_id": attempt_id, "exit_code": exit_code,
+            "error_kind": err_k,
+            "summary": parsed.summary or "uncontained launch with session; leases pinned indeterminate",
+            "served_model": parsed.served_model, "served_vendor": parsed.served_vendor,
+            "proof": parsed.proof, "usage": parsed.usage, "log_path": str(log_path),
+            "session_id": parsed.session_id or live_session_id, "effort_served": parsed.effort_served,
+            "steer_mode": steer_mode, "cleanup_verified": False,
+        }
     if canon_sid and parsed.session_id and parsed.session_id != canon_sid:
         _finalize_attempt(
             store, task_id, int(attempt_id), account["alias"],
@@ -804,12 +859,13 @@ def run_attempt(
             proof=parsed.proof, error_kind="resume_session_mismatch",
             summary=f"resume mismatch: asked={canon_sid!r} got={parsed.session_id!r}",
             exit_code=exit_code, usage=parsed.usage, session_id=parsed.session_id, cli_name=account["cli"],
+            cleanup_verified=cleanup_verified,
         )
         return {"ok": False, "attempt_id": attempt_id, "exit_code": exit_code, "error_kind": "resume_session_mismatch",
                 "summary": f"resume mismatch: asked={canon_sid!r} got={parsed.session_id!r}",
                 "log_path": str(log_path), "served_model": parsed.served_model,
                 "served_vendor": parsed.served_vendor, "proof": parsed.proof,
-                "session_id": parsed.session_id, "steer_mode": steer_mode}
+                "session_id": parsed.session_id, "steer_mode": steer_mode, "cleanup_verified": cleanup_verified}
     _finalize_attempt(
         store, task_id, int(attempt_id), account["alias"],
         ok=parsed.ok, served_model=parsed.served_model, served_vendor=parsed.served_vendor,
@@ -817,6 +873,7 @@ def run_attempt(
         exit_code=exit_code, usage=parsed.usage, session_id=parsed.session_id or live_session_id,
         effort_served=parsed.effort_served, rate_limits=parsed.rate_limits or observed_rates,
         cred_exp_ms=parsed.credential_expires_at_ms or observed_cred_exp, cli_name=account["cli"],
+        cleanup_verified=cleanup_verified,
     )
     return {
         "ok": parsed.ok, "attempt_id": attempt_id, "exit_code": exit_code,
@@ -824,5 +881,5 @@ def run_attempt(
         "served_model": parsed.served_model, "served_vendor": parsed.served_vendor,
         "proof": parsed.proof, "usage": parsed.usage, "log_path": str(log_path),
         "session_id": parsed.session_id or live_session_id, "effort_served": parsed.effort_served,
-        "steer_mode": steer_mode,
+        "steer_mode": steer_mode, "cleanup_verified": cleanup_verified,
     }

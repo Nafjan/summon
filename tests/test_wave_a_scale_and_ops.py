@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -999,7 +1001,10 @@ def test_wave_a7_readonly_pre_pid_no_lease_windows_scope_and_surviving_git_child
 
         # 5. Surviving Git child prevents premature rolled_back until confirmed dead
         subprocess.run(["git", "update-ref", "refs/heads/main", old_sha, new_sha], cwd=repo, check=True)
-        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        sleeper = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            start_new_session=(os.name != "nt"),
+        )
         try:
             s_birth = process_birth_token(sleeper.pid)
             t_sg = st.add_task({"title": "sg", "prompt": "p", "write": True, "cwd": str(repo)})
@@ -1024,12 +1029,291 @@ def test_wave_a7_readonly_pre_pid_no_lease_windows_scope_and_surviving_git_child
                 assert st.query_one("SELECT 1 FROM lease WHERE resource = ?", (f"merge:{t_sg}",)) is not None
                 with pytest.raises(RuntimeError, match="merge in progress"):
                     st.increment_ruling_rev(t_sg, "block me")
+            if sys.platform == "linux":
+                assert reconcile_merge_claim(st, t_sg, repo) == "active"
+                sleeper.wait(timeout=3)
+                f_sg2 = st.append_event(
+                    "merge.claim",
+                    {
+                        "ref_name": "refs/heads/main", "target_branch": "main",
+                        "old_target": old_sha, "new_sha": new_sha, "supervisor": "dead:99999",
+                        "repo_cwd": str(repo.resolve()), "git_common_dir": _repo_common_dir(repo),
+                        "git_pid": sleeper.pid, "git_birth": "linux:1:1:boot-old", "git_scope_unit": None,
+                        "git_contained": True,
+                    },
+                    task_id=t_sg,
+                )
+                st._conn.execute("UPDATE lease SET fence = ? WHERE resource = ?", (f_sg2, f"merge:{t_sg}"))
+                st._conn.commit()
             assert reconcile_merge_claim(st, t_sg, repo) == "rolled_back"
             assert st.query_one("SELECT 1 FROM lease WHERE resource = ?", (f"merge:{t_sg}",)) is None
         finally:
             if sleeper.poll() is None:
                 sleeper.kill()
                 sleeper.wait(timeout=3)
+
+
+def test_wave_a8_dual_error_cleanup_uncontained_lease_and_early_notif_overflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import summon_core.proc as proc_mod
+    from summon_adapters.base import AuthStatus, ParsedTurn, StreamEvent, TurnCommand, TurnRequest
+    from summon_core.capacity import admit_and_reserve
+    from summon_core.contract import dispatch_verb, execute_task
+    from summon_core.live_codex import run_codex_app_server_turn
+
+    repo = tmp_path / "r_a8"
+    repo.mkdir()
+    sr = tmp_path / "sr_a8"
+
+    class _InitMismatchStub:
+        def __init__(self, with_session: bool = False, ok_turn: bool = False):
+            self.name = "claude"
+            self.supports_read_only = True
+            self.isolation_level = "verified"
+            self.home_env_var = "CLAUDE_CONFIG_DIR"
+            self.steer_mode = "live"
+            self._with_session = with_session
+            self._ok_turn = ok_turn
+
+        def build_command(self, req: TurnRequest) -> TurnCommand:
+            if self._ok_turn:
+                ev = {"type": "result", "subtype": "success", "is_error": False, "result": "OK", "model": "m-ok"}
+                if self._with_session:
+                    ev["session_id"] = "s-uncont-1"
+                script = f"import json,time; print(json.dumps({ev!r}), flush=True); time.sleep(0.05)"
+                return TurnCommand(argv=[sys.executable, "-c", script], keep_stdin_open=False)
+            ev = {"type": "system", "subtype": "init", "model": "m-WRONG"}
+            if self._with_session:
+                ev["session_id"] = "s-mm-1"
+            script = f"import json,time; print(json.dumps({ev!r}), flush=True); time.sleep(0.15)"
+            return TurnCommand(argv=[sys.executable, "-c", script], keep_stdin_open=True)
+
+        def parse_event(self, line: str) -> StreamEvent | None:
+            d = json.loads(line)
+            if d.get("type") == "system":
+                return StreamEvent("init", session_id=d.get("session_id"), model=d.get("model"))
+            if d.get("type") == "result":
+                return StreamEvent("result", session_id=d.get("session_id"), model=d.get("model"), text=d.get("result"))
+            return StreamEvent("other")
+
+        def parse_output(self, stdout: str, stderr: str, exit_code: int) -> ParsedTurn:
+            d = json.loads(stdout.strip().splitlines()[-1]) if stdout.strip() else {}
+            if self._ok_turn:
+                return ParsedTurn(ok=True, text="OK", summary="OK", served_model=d.get("model"),
+                                  served_vendor="anthropic", proof="reported", session_id=d.get("session_id"))
+            return ParsedTurn(ok=False, text="", summary="mismatch", error_kind="first_event_model_mismatch")
+
+        def probe_auth(self, account_home=None): return AuthStatus("authenticated", "ok")
+        def probe_quota(self, account_home=None): return []
+
+    class _CodexInitFailStub:
+        name = "codex"
+        supports_read_only = True
+        isolation_level = "verified"
+        home_env_var = "CODEX_HOME"
+        steer_mode = "live"
+
+        def build_command(self, req: TurnRequest) -> TurnCommand:
+            script = (
+                "import json,sys\n"
+                "raw=sys.stdin.readline()\n"
+                "msg=json.loads(raw)\n"
+                "print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'error':{'code':-32000,'message':'init boom'}}),flush=True)\n"
+            )
+            return TurnCommand(argv=[sys.executable, "-c", script], keep_stdin_open=True, transport="codex_app_server")
+
+        def parse_output(self, stdout: str, stderr: str, exit_code: int) -> ParsedTurn:
+            return ParsedTurn(ok=False, text="", summary="init boom", error_kind="provider_error")
+
+        def probe_auth(self, account_home=None): return AuthStatus("authenticated", "ok")
+        def probe_quota(self, account_home=None): return []
+
+    with open_store(sr) as st:
+        st.upsert_account("a1", "claude", "default:claude", slots=1, auth="authenticated")
+        st.upsert_account("cx", "codex", "default:codex", slots=1, auth="authenticated")
+        monkeypatch.setattr("summon_core.contract.probe_cli_default_model", lambda _c, _h: {"model": None})
+
+        # 1. File 20: CLI first_event_model_mismatch WITHOUT session + stop_tree -> False
+        t1 = st.add_task({"title": "mm_nosess", "prompt": "p", "cwd": str(repo), "cli": "claude",
+                          "account": "a1", "model": "m-ASKED", "exact_model": True, "live_steer": True})
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("summon_core.runner.get_adapter", lambda _n: _InitMismatchStub(with_session=False))
+            mp.setattr("summon_core.runner.stop_tree", lambda cp, grace_s=1.0: False)
+            r1 = execute_task(st, t1, sr)
+        assert r1["ok"] is False and r1["state"] == "unknown" and r1["reason"] == "first_event_model_mismatch"
+        a1 = st.query_one("SELECT id, error, phase FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1", (t1,))
+        assert a1["error"] == "first_event_model_mismatch" and a1["phase"] == "cleanup_unverified"
+        assert dispatch_verb("task", {"action": "requeue", "title": str(t1), "cwd": str(repo)}, state_root=sr)["ok"] is False
+        st._conn.execute("UPDATE task SET state = 'queued' WHERE id = ?", (t1,))
+        st._conn.commit()
+        dec1, aid1, _ = admit_and_reserve(st, t1, "dead:1", free_ram_mb=4096)
+        assert dec1.action == "hold" and aid1 is None
+        st._conn.execute("UPDATE task SET state = 'unknown' WHERE id = ?", (t1,))
+        st._conn.execute("UPDATE attempt SET scope_unit = 'summon-mm1.scope', supervisor = 'linux:999:1:boot-A', birth = 'linux:100:1:boot-A' WHERE id = ?", (a1["id"],))
+        st._conn.commit()
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("summon_core.contract.sys.platform", "linux")
+            mp.setattr("summon_core.contract.is_process_alive", lambda pid, birth=None: False)
+            mp.setattr("summon_core.contract.stop_scope_unit", lambda u, grace_s=2.0: False)
+            mp.setattr("summon_core.contract.verify_descendants_dead", lambda pid, birth=None, **kw: False)
+            assert dispatch_verb("task", {"action": "reconcile", "title": str(t1), "requeue": True, "cwd": str(repo)}, state_root=sr)["ok"] is False
+            mp.setattr("summon_core.contract.stop_scope_unit", lambda u, grace_s=2.0: True)
+            assert dispatch_verb("task", {"action": "reconcile", "title": str(t1), "requeue": True, "cwd": str(repo)}, state_root=sr)["ok"] is True
+        a1_after = st.query_one("SELECT error, phase FROM attempt WHERE id = ?", (a1["id"],))
+        assert a1_after["error"] == "first_event_model_mismatch" and a1_after["phase"] == "reconciled"
+        dec1_ok, aid1_ok, _ = admit_and_reserve(st, t1, "dead:2", free_ram_mb=4096)
+        assert dec1_ok.action == "admit" and aid1_ok is not None
+        st._conn.execute("UPDATE attempt SET ended = ? WHERE id = ?", (now_ms(), aid1_ok))
+        st._conn.execute("DELETE FROM lease WHERE holder = ?", (aid1_ok,))
+        st._conn.commit()
+
+        # 2. File 20: CLI first_event_model_mismatch WITH session + stop_tree -> False
+        t2 = st.add_task({"title": "mm_sess", "prompt": "p", "cwd": str(repo), "cli": "claude",
+                          "account": "a1", "model": "m-ASKED", "exact_model": True, "live_steer": True})
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("summon_core.runner.get_adapter", lambda _n: _InitMismatchStub(with_session=True))
+            mp.setattr("summon_core.runner.stop_tree", lambda cp, grace_s=1.0: False)
+            r2 = execute_task(st, t2, sr)
+        assert r2["ok"] is False and r2["state"] == "unknown" and r2["reason"] == "first_event_model_mismatch"
+        a2 = st.query_one("SELECT id, error, phase FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1", (t2,))
+        assert a2["error"] == "first_event_model_mismatch" and a2["phase"] == "cleanup_unverified"
+        l2 = st.query_one("SELECT resource, indeterminate FROM lease WHERE holder = ?", (a2["id"],))
+        assert l2 is not None and l2["resource"] == "session:claude:s-mm-1" and int(l2["indeterminate"]) == 1
+        assert dispatch_verb("task", {"action": "requeue", "title": str(t2), "cwd": str(repo)}, state_root=sr)["ok"] is False
+        st._conn.execute("UPDATE attempt SET scope_unit = 'summon-mm2.scope', supervisor = 'linux:999:1:boot-A', birth = 'linux:101:1:boot-A' WHERE id = ?", (a2["id"],))
+        st._conn.commit()
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("summon_core.contract.sys.platform", "linux")
+            mp.setattr("summon_core.contract.is_process_alive", lambda pid, birth=None: False)
+            mp.setattr("summon_core.contract.stop_scope_unit", lambda u, grace_s=2.0: True)
+            assert dispatch_verb("task", {"action": "reconcile", "title": str(t2), "requeue": True, "cwd": str(repo)}, state_root=sr)["ok"] is True
+        assert st.query_one("SELECT 1 FROM lease WHERE holder = ?", (a2["id"],)) is None
+
+        # 3. File 20: Codex initialize provider_error + stop_tree -> False
+        t3 = st.add_task({"title": "cx_init", "prompt": "p", "cwd": str(repo), "cli": "codex",
+                          "account": "cx", "live_steer": True})
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("summon_core.runner.get_adapter", lambda _n: _CodexInitFailStub())
+            mp.setattr("summon_core.live_codex.stop_tree", lambda cp, grace_s=1.0: False)
+            r3 = execute_task(st, t3, sr)
+        assert r3["ok"] is False and r3["state"] == "unknown" and r3["reason"] == "provider_error"
+        a3 = st.query_one("SELECT id, error, phase FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1", (t3,))
+        assert a3["error"] == "provider_error" and a3["phase"] == "cleanup_unverified"
+        assert dispatch_verb("task", {"action": "requeue", "title": str(t3), "cwd": str(repo)}, state_root=sr)["ok"] is False
+        st._conn.execute("UPDATE task SET state = 'queued' WHERE id = ?", (t3,))
+        st._conn.commit()
+        dec3, aid3, _ = admit_and_reserve(st, t3, "dead:1", free_ram_mb=4096)
+        assert dec3.action == "hold" and aid3 is None
+        st._conn.execute("UPDATE task SET state = 'unknown' WHERE id = ?", (t3,))
+        st._conn.execute("UPDATE attempt SET scope_unit = NULL, supervisor = 'dead:999', birth = NULL WHERE id = ?", (a3["id"],))
+        st._conn.commit()
+        assert dispatch_verb("task", {"action": "reconcile", "title": str(t3), "requeue": True, "cwd": str(repo)}, state_root=sr)["ok"] is True
+
+        # 4. File 20: after_stop={"mode":"fresh"} does NOT mask failed cleanup
+        t4 = st.add_task({"title": "after_stop_race", "prompt": "p", "cwd": str(repo), "cli": "claude",
+                          "account": "a1", "model": "m-ASKED", "exact_model": True, "live_steer": True})
+        def _stop_and_fail(cp, grace_s=1.0):
+            la4 = st.query_one("SELECT id FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1", (t4,))
+            st.set_attempt_after_stop(int(la4["id"]), {"mode": "fresh", "note": "should not override"})
+            return False
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("summon_core.runner.get_adapter", lambda _n: _InitMismatchStub(with_session=False))
+            mp.setattr("summon_core.runner.stop_tree", _stop_and_fail)
+            r4 = execute_task(st, t4, sr)
+        assert r4["ok"] is False and r4["state"] == "unknown"
+        a4 = st.query_one("SELECT after_stop, phase FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1", (t4,))
+        assert a4["after_stop"] is None and a4["phase"] == "cleanup_unverified"
+
+        # 5. File 21: uncontained Linux stop_tree returns False, leased run pins until reboot, unleased RO succeeds
+        class _FakeLeader:
+            pid = 8888
+            def poll(self): return 0
+            def wait(self, timeout=None): return 0
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(proc_mod.sys, "platform", "linux")
+            mp.setattr(proc_mod, "_NT", False)
+            mp.setattr(proc_mod.os, "killpg", lambda pg, sig: None, raising=False)
+            cp_uncont = proc_mod.ContainedProcess(proc=_FakeLeader(), pgid=8888, contained=False, scope_unit=None)
+            assert proc_mod.stop_tree(cp_uncont, grace_s=0.1) is False
+
+        real_spawn = proc_mod.spawn_contained
+        def _spawn_uncont(*a, **k):
+            cp = real_spawn(*a, **k)
+            cp.contained = False
+            cp.scope_unit = None
+            return cp
+
+        t5_lease = st.add_task({"title": "uncont_sess", "prompt": "p", "cwd": str(repo), "cli": "claude", "account": "a1"})
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("summon_core.runner.get_adapter", lambda _n: _InitMismatchStub(with_session=True, ok_turn=True))
+            mp.setattr("summon_core.runner.spawn_contained", _spawn_uncont)
+            mp.setattr("summon_core.runner.stop_tree", lambda cp, grace_s=1.0: False)
+            r5 = execute_task(st, t5_lease, sr)
+        assert r5["ok"] is False and r5["state"] == "unknown"
+        a5 = st.query_one("SELECT id, phase FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1", (t5_lease,))
+        assert a5["phase"] == "cleanup_unverified"
+        l5 = st.query_one("SELECT resource, indeterminate FROM lease WHERE holder = ?", (a5["id"],))
+        assert l5 is not None and l5["resource"] == "session:claude:s-uncont-1" and int(l5["indeterminate"]) == 1
+        st._conn.execute("UPDATE attempt SET scope_unit = NULL, supervisor = 'linux:999:1:boot-NOW', birth = 'linux:102:1:boot-NOW' WHERE id = ?", (a5["id"],))
+        st._conn.commit()
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(proc_mod.sys, "platform", "linux")
+            mp.setattr(proc_mod, "_linux_boot_id", lambda: "boot-NOW")
+            mp.setattr("summon_core.contract.sys.platform", "linux")
+            mp.setattr("summon_core.contract.is_process_alive", lambda pid, birth=None: False)
+            mp.setattr("summon_core.contract.verify_descendants_dead", lambda pid, birth=None, **kw: False)
+            ref5 = dispatch_verb("task", {"action": "reconcile", "title": str(t5_lease), "requeue": True, "cwd": str(repo)}, state_root=sr)
+            assert ref5["ok"] is False and ref5["state"] == "unknown"
+            assert st.query_one("SELECT 1 FROM lease WHERE holder = ?", (a5["id"],)) is not None
+
+            st._conn.execute("UPDATE attempt SET supervisor = 'linux:999:1:boot-PREV', birth = 'linux:102:1:boot-PREV' WHERE id = ?", (a5["id"],))
+            st._conn.commit()
+            ok5 = dispatch_verb("task", {"action": "reconcile", "title": str(t5_lease), "requeue": True, "cwd": str(repo)}, state_root=sr)
+            assert ok5["ok"] is True and ok5["state"] == "queued"
+            assert st.query_one("SELECT 1 FROM lease WHERE holder = ?", (a5["id"],)) is None
+
+        t5_ro = st.add_task({"title": "uncont_ro", "prompt": "p", "cwd": str(repo), "cli": "claude", "account": "a1"})
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("summon_core.runner.get_adapter", lambda _n: _InitMismatchStub(with_session=False, ok_turn=True))
+            mp.setattr("summon_core.runner.spawn_contained", _spawn_uncont)
+            mp.setattr("summon_core.runner.stop_tree", lambda cp, grace_s=1.0: False)
+            r5_ro = execute_task(st, t5_ro, sr)
+        assert r5_ro["ok"] is True and r5_ro["state"] == "done"
+
+        # 6. File 19 §1: early_notifs preserves 256 events and fails explicitly on event 257
+        def _run_early(n_deltas: int) -> dict:
+            th_id = f"th-en-{n_deltas}"
+            srv = tmp_path / f"mock_early_{n_deltas}.py"
+            srv.write_text(
+                "import json,sys\n"
+                "for raw in sys.stdin:\n"
+                "  msg=json.loads(raw); m=msg.get('method'); rid=msg.get('id')\n"
+                "  if m=='initialize': print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{}}),flush=True)\n"
+                f"  elif m=='thread/start': print(json.dumps({{'jsonrpc':'2.0','id':rid,'result':{{'thread':{{'id':'{th_id}'}}}}}}),flush=True)\n"
+                "  elif m=='turn/start':\n"
+                f"    for i in range({n_deltas}):\n"
+                f"      print(json.dumps({{'jsonrpc':'2.0','method':'item/agentMessage/delta','params':{{'threadId':'{th_id}','turnId':'tu-en','itemId':'d1','delta':'d'}}}}),flush=True)\n"
+                f"    print(json.dumps({{'jsonrpc':'2.0','method':'item/completed','params':{{'threadId':'{th_id}','turnId':'tu-en','item':{{'id':'a1','type':'agentMessage','text':'EARLY_ANS'}}}}}}),flush=True)\n"
+                "    print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'turn':{'id':'tu-en'}}}),flush=True)\n"
+                f"    print(json.dumps({{'jsonrpc':'2.0','method':'item/completed','params':{{'threadId':'{th_id}','turnId':'tu-en','item':{{'id':'a2','type':'agentMessage','text':'LATE_ANS'}}}}}}),flush=True)\n"
+                f"    print(json.dumps({{'jsonrpc':'2.0','method':'turn/completed','params':{{'threadId':'{th_id}','turnId':'tu-en','turn':{{'id':'tu-en','status':'completed'}}}}}}),flush=True)\n"
+                "    break\n",
+                encoding="utf-8",
+            )
+            t_en = st.add_task({"prompt": "hi", "cwd": str(repo)})
+            aid_en = int(st._conn.execute("INSERT INTO attempt(task, account, started, steer_mode) VALUES (?, 'cx', ?, 'live')", (t_en, now_ms())).lastrowid)
+            return run_codex_app_server_turn(
+                st, t_en, aid_en,
+                TurnCommand(argv=[sys.executable, str(srv)], keep_stdin_open=True, transport="codex_app_server"),
+                TurnRequest(prompt="hi", cwd=str(repo), live_steer=True),
+                repo, tmp_path / f"early_{n_deltas}.log", {}, wall_timeout_s=30.0,
+            )
+
+        r_256 = _run_early(255)
+        assert r_256["ok"] is True and "EARLY_ANS" in r_256["full_text"] and "LATE_ANS" in r_256["full_text"]
+        r_257 = _run_early(256)
+        assert r_257["ok"] is False and r_257["error_kind"] == "early_notif_overflow"
 
 
 

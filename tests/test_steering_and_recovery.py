@@ -173,7 +173,8 @@ def test_live_stdin_steer_interrupt_session_lock_and_first_event_mismatch(tmp_pa
         monkeypatch.setattr("summon_core.runner.get_adapter", lambda _n: _LiveStub("steer"))
         def _send_later():
             time.sleep(0.3)
-            st.queue_control(tid, "steer", "STEERED_OK")
+            with open_store(state_root) as st_s:
+                st_s.queue_control(tid, "steer", "STEERED_OK")
         t = threading.Thread(target=_send_later, daemon=True)
         t.start()
         res = run_attempt(st, tid, acct, "start", tmp_path, state_root / "logs", live_steer=True)
@@ -848,7 +849,8 @@ def test_r4_closure_all_remaining_astra_items(tmp_path: Path, monkeypatch: pytes
         monkeypatch.setattr("summon_core.runner.get_adapter", lambda _n: _SteerOnceStub())
         def _send_one():
             time.sleep(0.15)
-            st.queue_control(t_so, "steer", "ONCE_ONLY")
+            with open_store(sr) as st_s:
+                st_s.queue_control(t_so, "steer", "ONCE_ONLY")
         th = threading.Thread(target=_send_one, daemon=True); th.start()
         r_so = run_attempt(st, t_so, ac1, "start", tmp_path, sr / "logs", live_steer=True)
         th.join(timeout=2)

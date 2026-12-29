@@ -386,17 +386,22 @@ def unresolved_task_attempt_reason(conn: sqlite3.Connection, task_id: int) -> st
         ).fetchone()
         if last_rec_seq <= int(ev_row["s"] if ev_row else 0):
             return f"t-{tid} has unsettled pre-PID launch on attempt#{unsettled['id']} (reconcile first)"
-    la = conn.execute(
-        "SELECT id, error FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1",
+    unrec = conn.execute(
+        "SELECT id, phase, error FROM attempt "
+        "WHERE task = ? AND ("
+        "  phase IN ('cleanup_unverified', 'uncertain') "
+        "  OR (error IN ('cleanup_unverified', 'supervisor_crashed', 'orphaned_process') AND COALESCE(phase, '') <> 'reconciled')"
+        ") ORDER BY id DESC LIMIT 1",
         (tid,),
     ).fetchone()
-    if la is not None and la["error"] in ("cleanup_unverified", "supervisor_crashed", "orphaned_process"):
+    if unrec is not None:
         ev_row = conn.execute(
             "SELECT COALESCE(max(seq), 0) AS s FROM event WHERE task = ? AND kind IN ('attempt.end', 'attempt.reconciled_unknown')",
             (tid,),
         ).fetchone()
         if last_rec_seq <= int(ev_row["s"] if ev_row else 0):
-            return f"t-{tid} has unreconciled {la['error']} on attempt#{la['id']} (reconcile first)"
+            lbl = "cleanup_unverified" if unrec["phase"] == "cleanup_unverified" else (unrec["error"] or unrec["phase"])
+            return f"t-{tid} has unreconciled {lbl} on attempt#{unrec['id']} (reconcile first)"
     return None
 
 

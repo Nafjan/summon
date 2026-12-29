@@ -310,6 +310,39 @@ def spawn_contained(
     )
 
 
+def stop_process_group(cp: ContainedProcess, *, grace_s: float = 2.0) -> bool:
+    """Best-effort fallback stop for leader/process group (does not certify escaped descendants)."""
+    if _NT:
+        if cp.proc.poll() is None:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(cp.proc.pid)],
+                           capture_output=True, **run_flags())
+        try:
+            cp.proc.wait(timeout=max(0.5, grace_s))
+        except subprocess.TimeoutExpired:
+            return False
+        return cp.proc.poll() is not None
+    pgid = cp.pgid or cp.proc.pid
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + max(0.2, grace_s)
+    while time.monotonic() < deadline and cp.proc.poll() is None:
+        time.sleep(0.05)
+    # Always send SIGKILL to process group to reap any grandchildren still in the group
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(pgid, getattr(signal, "SIGKILL", signal.SIGTERM))
+        except OSError:
+            pass
+    try:
+        cp.proc.wait(timeout=max(0.5, grace_s))
+    except subprocess.TimeoutExpired:
+        return False
+    return cp.proc.poll() is not None
+
+
 def stop_tree(cp: ContainedProcess, *, grace_s: float = 2.0) -> bool:
     """Terminate entire process tree whether or not the leader already exited."""
     if sys.platform == "linux" and cp.scope_unit:
@@ -367,34 +400,13 @@ def stop_tree(cp: ContainedProcess, *, grace_s: float = 2.0) -> bool:
             except subprocess.TimeoutExpired:
                 pass
             return terminated
-        # Uncontained fallback: taskkill /F /T on leader PID
-        if cp.proc.poll() is None:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(cp.proc.pid)],
-                           capture_output=True, **run_flags())
-        try:
-            cp.proc.wait(timeout=max(0.5, grace_s))
-        except subprocess.TimeoutExpired:
-            return False
-        return True
-
-    pgid = cp.pgid or cp.proc.pid
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except OSError:
-        pass
-    deadline = time.monotonic() + max(0.2, grace_s)
-    while time.monotonic() < deadline and cp.proc.poll() is None:
-        time.sleep(0.05)
-    # Always send SIGKILL to process group to reap any detached grandchildren
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except OSError:
-        pass
-    try:
-        cp.proc.wait(timeout=max(0.5, grace_s))
-    except subprocess.TimeoutExpired:
+        stop_process_group(cp, grace_s=grace_s)
         return False
-    return True
+    if sys.platform == "linux":
+        # Uncontained Linux fallback: reap the group, but never claim escaped setsid descendants are dead.
+        stop_process_group(cp, grace_s=grace_s)
+        return False
+    return stop_process_group(cp, grace_s=grace_s)
 
 
 def close_job(cp: ContainedProcess) -> None:

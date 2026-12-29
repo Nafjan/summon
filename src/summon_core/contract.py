@@ -517,6 +517,27 @@ def execute_task(
         if final_sid:
             model_extra["resume_ref"] = final_sid
 
+        if res.get("cleanup_verified") is False:
+            orig_err = res.get("error_kind") or "cleanup_unverified"
+            unk_reason = f"cleanup_unverified: {orig_err}" if orig_err != "cleanup_unverified" else "cleanup_unverified"
+            with store.tx() as conn:
+                conn.execute("UPDATE attempt SET after_stop = NULL WHERE id = ?", (int(attempt_id),))
+                la = conn.execute("SELECT max(id) AS m FROM attempt WHERE task = ?", (int(task_id),)).fetchone()
+                if int((la["m"] if la else 0) or 0) == int(attempt_id):
+                    conn.execute("UPDATE task SET state = 'unknown', reason = ? WHERE id = ?", (unk_reason, int(task_id)))
+                    store.append_event("task.state", {"state": "unknown", "reason": unk_reason}, task_id=int(task_id), conn=conn)
+                    final_st = "unknown"
+                else:
+                    tr_cur = conn.execute("SELECT state FROM task WHERE id = ?", (int(task_id),)).fetchone()
+                    final_st = str(tr_cur["state"]) if tr_cur else "unknown"
+            return compact(
+                "run", ok=False, task=task_id, state=final_st, exit_code=res.get("exit_code"),
+                served_model=res.get("served_model"), served_vendor=res.get("served_vendor"),
+                proof=res.get("proof"), summary=res.get("summary") or unk_reason,
+                log_path=res.get("log_path"), reason=orig_err,
+                extra={**model_extra, "cleanup_verified": False},
+            )
+
         arow = store.query_one("SELECT after_stop FROM attempt WHERE id = ?", (int(attempt_id),))
         if arow and arow["after_stop"]:
             ek = res.get("error_kind") or "stopped_by_operator"
@@ -636,10 +657,25 @@ def execute_task(
         )
     except Exception as exc:
         err = f"execution_error: {str(exc)[:180]}"
+        ar_exc = store.query_one("SELECT phase FROM attempt WHERE id = ?", (int(attempt_id),))
         with store.tx() as conn:
             conn.execute("UPDATE attempt SET ended = ?, error = ?, phase = 'failed' WHERE id = ? AND ended IS NULL", (now_ms(), err, attempt_id))
             store.expire_attempt_controls(attempt_id, forward_steers_to_mail=True, conn=conn)
             store.append_event("attempt.end", {"attempt_id": attempt_id, "error": err}, task_id=task_id, conn=conn)
+        if ar_exc and ar_exc["phase"] == "cleanup_unverified":
+            unk_reason = f"cleanup_unverified: {err}"
+            with store.tx() as conn:
+                conn.execute("UPDATE attempt SET after_stop = NULL WHERE id = ?", (int(attempt_id),))
+                la = conn.execute("SELECT max(id) AS m FROM attempt WHERE task = ?", (int(task_id),)).fetchone()
+                if int((la["m"] if la else 0) or 0) == int(attempt_id):
+                    conn.execute("UPDATE task SET state = 'unknown', reason = ? WHERE id = ?", (unk_reason, int(task_id)))
+                    store.append_event("task.state", {"state": "unknown", "reason": unk_reason}, task_id=int(task_id), conn=conn)
+                    final_st = "unknown"
+                else:
+                    tr_cur = conn.execute("SELECT state FROM task WHERE id = ?", (int(task_id),)).fetchone()
+                    final_st = str(tr_cur["state"]) if tr_cur else "unknown"
+            return compact("run", ok=False, task=task_id, state=final_st, summary=err, reason=err,
+                           extra={"cleanup_verified": False})
         final_st = _finish_attempt_state(store, task_id, attempt_id, "failed", err)
         return compact("run", ok=False, task=task_id, state=final_st, summary=err, reason=err)
     finally:
@@ -947,11 +983,14 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                 if mc_st == "committed":
                     return compact("task", ok=True, task=tid, state="done", summary=f"reconciled committed merge for t-{tid}")
                 atts = store.query(
-                    """SELECT id, pid, birth, supervisor, scope_unit, launch_state, ended
+                    """SELECT id, pid, birth, supervisor, scope_unit, launch_state, ended, phase, error
                        FROM attempt
                        WHERE task = ?
                          AND (ended IS NULL
                               OR (pid IS NULL AND launch_state IN ('spawning', 'aborted'))
+                              OR phase IN ('cleanup_unverified', 'uncertain')
+                              OR (error IN ('cleanup_unverified', 'supervisor_crashed', 'orphaned_process')
+                                  AND COALESCE(phase, '') <> 'reconciled')
                               OR id IN (SELECT holder FROM lease WHERE indeterminate = 1)
                               OR id = (SELECT max(id) FROM attempt WHERE task = ?))
                        ORDER BY id DESC""",
@@ -961,7 +1000,7 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                     spid = birth_token_pid(a["supervisor"])
                     if spid and is_process_alive(spid, a["supervisor"]):
                         return compact("task", ok=False, task=tid, state="unknown", summary=f"refused: supervisor for t-{tid} is still alive")
-                    prior_boot = linux_birth_is_prior_boot(a["supervisor"])
+                    prior_boot = linux_birth_is_prior_boot(a["birth"]) if a["birth"] else linux_birth_is_prior_boot(a["supervisor"])
                     if a["scope_unit"] and not a["pid"] and not prior_boot:
                         return compact(
                             "task", ok=False, task=tid, state="unknown",
@@ -983,6 +1022,12 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                                 )
                     elif a["scope_unit"]:
                         stop_scope_unit(a["scope_unit"])
+                    elif sys.platform == "linux" and a["pid"] and not prior_boot:
+                        if not verify_descendants_dead(a["pid"], a["birth"]):
+                            return compact(
+                                "task", ok=False, task=tid, state="unknown",
+                                summary=f"refused: uncontained Linux attempt#{a['id']} for t-{tid} cannot prove escaped descendants dead without a systemd scope (wait for reboot)",
+                            )
                 att = atts[0] if atts else None
                 new_st = "queued" if args.get("requeue") else "held"
                 with store.tx() as conn:
@@ -991,12 +1036,21 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                         return compact("task", ok=False, task=tid, state=str(tr_cur["state"]) if tr_cur else None,
                                        summary=f"t-{tid} is no longer unknown")
                     for a in atts:
-                        if a["ended"] is None or a["launch_state"] == "spawning":
+                        mark_reconciled = int(
+                            a["phase"] in ("cleanup_unverified", "uncertain")
+                            or (a["error"] in ("cleanup_unverified", "supervisor_crashed", "orphaned_process")
+                                and (a["phase"] or "") != "reconciled")
+                        )
+                        if (a["ended"] is None
+                                or a["launch_state"] in ("spawning", "aborted")
+                                or mark_reconciled):
                             conn.execute(
                                 "UPDATE attempt SET ended = COALESCE(ended, ?), "
-                                "launch_state = CASE WHEN launch_state = 'spawning' THEN 'aborted' ELSE launch_state END "
+                                "launch_state = CASE WHEN pid IS NULL AND launch_state IN ('spawning', 'aborted') THEN 'reconciled' "
+                                "WHEN launch_state = 'spawning' THEN 'aborted' ELSE launch_state END, "
+                                "phase = CASE WHEN ? THEN 'reconciled' ELSE phase END "
                                 "WHERE id = ?",
-                                (now_ms(), int(a["id"])),
+                                (now_ms(), mark_reconciled, int(a["id"])),
                             )
                     conn.execute(
                         "DELETE FROM lease WHERE holder IN (SELECT id FROM attempt WHERE task = ?)", (tid,)

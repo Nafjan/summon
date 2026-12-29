@@ -262,6 +262,10 @@ def run_codex_app_server_turn(
                 return msg
         return None
 
+    cp_spawned = False
+    tree_contained = True
+    tree_stopped = True
+    leader_exited = True
     cleanup_verified = True
     early_res: dict[str, Any] | None = None
     try:
@@ -270,6 +274,8 @@ def run_codex_app_server_turn(
         with store.tx() as conn:
             conn.execute("UPDATE attempt SET launch_state = 'spawning', scope_unit = ? WHERE id = ?", (unit_hint, attempt_id))
         cp = spawn_contained(cmd.argv, cwd=str(cwd), env=env, stdin_pipe=True, memory_limit_mb=memory_limit_mb, unit_hint=unit_hint)
+        cp_spawned = True
+        tree_contained = bool(cp.contained)
         with store.tx() as conn:
             cur = conn.execute(
                 "UPDATE attempt SET pid = ?, birth = ?, scope_unit = ?, launch_state = 'running' "
@@ -582,8 +588,12 @@ def run_codex_app_server_turn(
                 if ev_tid is not None and thread_id and str(ev_tid) != thread_id:
                     continue
                 if not turn_started_ack:
-                    if len(early_notifs) < 256:
-                        early_notifs.append((method, params))
+                    if len(early_notifs) >= 256:
+                        error_kind = error_kind or "early_notif_overflow"
+                        err_msg = "early notification buffer exceeded 256 events before turn/start reply"
+                        abort_loop = True
+                        break
+                    early_notifs.append((method, params))
                     continue
                 _handle_notif(method, params)
                 if turn_done:
@@ -613,9 +623,18 @@ def run_codex_app_server_turn(
             _refuse_and_forward_steer(cid, "turn ended before steer reply; forwarded to next-turn mail")
         pending_steer.clear()
         if cp is not None:
-            cleanup_verified = bool(stop_tree(cp, grace_s=1.0))
+            tree_stopped = bool(stop_tree(cp, grace_s=1.0))
+            leader_exited = bool(cp.proc.poll() is not None)
             close_job(cp)
             cp = None
+        if not cp_spawned or tree_stopped:
+            cleanup_verified = True
+        else:
+            has_excl = bool(
+                thread_id or req.resume_ref or req.permission != "read-only"
+                or store.query_one("SELECT 1 FROM lease WHERE holder = ?", (int(attempt_id),))
+            )
+            cleanup_verified = bool(not tree_contained and leader_exited and not has_excl)
         try:
             log_fh.close()
         except OSError:
