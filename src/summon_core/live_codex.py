@@ -267,6 +267,8 @@ def run_codex_app_server_turn(
     tree_stopped = True
     leader_exited = True
     cleanup_verified = True
+    uncontained_fallback = False
+    cleanup_fatal = False
     early_res: dict[str, Any] | None = None
     try:
         root_tag = hashlib.sha256(str(store.path).encode("utf-8")).hexdigest()[:8]
@@ -627,14 +629,16 @@ def run_codex_app_server_turn(
             leader_exited = bool(cp.proc.poll() is not None)
             close_job(cp)
             cp = None
-        if not cp_spawned or tree_stopped:
-            cleanup_verified = True
-        else:
+        cleanup_verified = bool((not cp_spawned) or tree_stopped)
+        if cp_spawned and not tree_stopped:
             has_excl = bool(
                 thread_id or req.resume_ref or req.permission != "read-only"
                 or store.query_one("SELECT 1 FROM lease WHERE holder = ?", (int(attempt_id),))
             )
-            cleanup_verified = bool(not tree_contained and leader_exited and not has_excl)
+            uncontained_fallback = bool(not tree_contained and leader_exited and not has_excl)
+        else:
+            uncontained_fallback = False
+        cleanup_fatal = bool(cp_spawned and not cleanup_verified and not uncontained_fallback)
         try:
             log_fh.close()
         except OSError:
@@ -643,11 +647,13 @@ def run_codex_app_server_turn(
 
     if early_res is not None:
         early_res["cleanup_verified"] = cleanup_verified
-        if not cleanup_verified:
+        early_res["contained"] = tree_contained
+        early_res["uncontained_fallback"] = uncontained_fallback
+        if cleanup_fatal:
             early_res["ok"] = False
             early_res["error_kind"] = early_res.get("error_kind") or "cleanup_unverified"
         return early_res
-    if not cleanup_verified:
+    if cleanup_fatal:
         ok = False
         error_kind = error_kind or "cleanup_unverified"
         err_msg = err_msg or "process tree termination unverified; leases pinned indeterminate"
@@ -663,4 +669,5 @@ def run_codex_app_server_turn(
         "served_vendor": canonical_vendor(final_model), "proof": final_proof,
         "usage": usage, "log_path": str(log_path), "session_id": thread_id, "effort_served": effort_served,
         "rate_limits": observed_rates, "cleanup_verified": cleanup_verified,
+        "contained": tree_contained, "uncontained_fallback": uncontained_fallback,
     }

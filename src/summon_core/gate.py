@@ -12,9 +12,9 @@ from typing import Any
 
 from summon_core.lease import FAR_FUTURE_MS
 from summon_core.proc import (
-    birth_token_pid, close_job, is_process_alive, kill_pid_tree, linux_birth_is_prior_boot,
-    make_scope_unit_hint, process_birth_token, run_flags, spawn_contained, stop_scope_unit,
-    stop_tree, verify_descendants_dead,
+    birth_token_pid, close_job, containment_available, is_process_alive, kill_pid_tree,
+    linux_birth_is_prior_boot, make_scope_unit_hint, process_birth_token, run_flags,
+    spawn_contained, stop_scope_unit, stop_tree, verify_descendants_dead,
 )
 
 _GIT_GO_GATE_PY = (
@@ -177,7 +177,7 @@ def _ref_outcome(repo_cwd: Path, ref_name: str, target_sha: str) -> str:
     return "unknown"
 
 
-def _merge_git_child_dead(meta: dict[str, Any], *, confirm_uncontained_dead: bool = False) -> bool:
+def _merge_git_child_dead(meta: dict[str, Any]) -> bool:
     if "git_pid" not in meta and "git_scope_unit" not in meta:
         return True
     gpid = meta.get("git_pid")
@@ -189,25 +189,17 @@ def _merge_git_child_dead(meta: dict[str, Any], *, confirm_uncontained_dead: boo
         return True
     if gpid and is_process_alive(gpid, gbirth):
         killed = bool(kill_pid_tree(gpid, gbirth, scope_unit=gscope) if gscope else kill_pid_tree(gpid, gbirth))
-        if is_process_alive(gpid, gbirth):
-            return False
-        if killed:
-            return True
-        if not gscope and sys.platform == "linux" and confirm_uncontained_dead:
-            return True
-        return False
+        return bool(killed and not is_process_alive(gpid, gbirth))
     if gscope and sys.platform == "linux":
         return bool(stop_scope_unit(gscope))
     if os.name == "nt":
-        return bool(gcontained or confirm_uncontained_dead)
+        return bool(gcontained)
     if sys.platform == "linux":
-        return bool(confirm_uncontained_dead)
+        return False
     return bool(verify_descendants_dead(gpid, gbirth, scope_unit=gscope)) if gpid else True
 
 
-def reconcile_merge_claim(
-    store: Store, task_id: int, repo_cwd: Path, *, confirm_uncontained_dead: bool = False,
-) -> str | None:
+def reconcile_merge_claim(store: Store, task_id: int, repo_cwd: Path) -> str | None:
     """Reconcile a stranded merge:<task_id> claim against the original repo's Git ref once merger and Git child exit."""
     merge_res = f"merge:{int(task_id)}"
     lease_row = store.query_one("SELECT holder, fence FROM lease WHERE resource = ?", (merge_res,))
@@ -236,13 +228,12 @@ def reconcile_merge_claim(
     caller_gdir = _repo_common_dir(repo_cwd)
     if caller_gdir is None or (expected_gdir and caller_gdir != expected_gdir):
         return "unknown"
-    if not _merge_git_child_dead(meta, confirm_uncontained_dead=confirm_uncontained_dead):
+    if not _merge_git_child_dead(meta):
         return "active"
     outcome = _ref_outcome(repo_cwd, str(ref_name), str(new_sha))
     if outcome == "unknown":
         return "unknown"
     landed = outcome == "committed"
-    rec_extra = {"operator_confirmed_dead": True} if confirm_uncontained_dead else {}
     with store.tx() as conn:
         if landed:
             conn.execute(
@@ -254,9 +245,9 @@ def reconcile_merge_claim(
                 {"state": "done", "head": str(new_sha), "reason": f"merged into {target_branch}"},
                 task_id=int(task_id), conn=conn,
             )
-            store.append_event("merge.reconciled", {"outcome": "committed", "head": str(new_sha), **rec_extra}, task_id=int(task_id), conn=conn)
+            store.append_event("merge.reconciled", {"outcome": "committed", "head": str(new_sha)}, task_id=int(task_id), conn=conn)
         else:
-            store.append_event("merge.reconciled", {"outcome": "rolled_back", "head": str(new_sha), **rec_extra}, task_id=int(task_id), conn=conn)
+            store.append_event("merge.reconciled", {"outcome": "rolled_back", "head": str(new_sha)}, task_id=int(task_id), conn=conn)
         conn.execute("DELETE FROM lease WHERE resource = ?", (merge_res,))
     return "committed" if landed else "rolled_back"
 
@@ -358,6 +349,11 @@ def merge_gate(
             git_argv = ["git", "merge", "--ff-only", new_sha]
         else:
             git_argv = ["git", "update-ref", ref_name, new_sha, old_target]
+        if sys.platform == "linux" and not containment_available():
+            return {
+                "ok": False,
+                "reason": "containment_unavailable: Linux user systemd manager (systemd-run --user --scope) required for Git merge updates",
+            }
         root_tag = hashlib.sha256(str(store.path).encode("utf-8")).hexdigest()[:8]
         git_unit_hint = make_scope_unit_hint(root_tag, int(receipt["attempt"]))
         git_cp = spawn_contained(

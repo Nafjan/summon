@@ -47,7 +47,7 @@ TOOLS: list[dict[str, Any]] = [
                 "resume": {"type": "string"}, "fresh": {"type": "boolean"}, "reason": {"type": "string"},
                 "due_min": {"type": "number"}, "quota_brake": {"type": "boolean"},
                 "substitute": {"type": "string"}, "approve_once": {"type": "boolean"},
-                "requeue": {"type": "boolean"}, "confirm_dead": {"type": "boolean"}, "cancel": {"type": "boolean"},
+                "requeue": {"type": "boolean"}, "cancel": {"type": "boolean"},
             },
             "required": ["cwd"],
         },

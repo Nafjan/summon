@@ -153,7 +153,6 @@ def build_parser() -> argparse.ArgumentParser:
     pt.add_argument("--owner")
     pt.add_argument("--approve-once", action="store_true")
     pt.add_argument("--requeue", action="store_true")
-    pt.add_argument("--confirm-dead", action="store_true")
     pt.add_argument("--cancel", action="store_true")
     pt.add_argument("--due-min", type=float)
     pt.add_argument("--json", action="store_true")

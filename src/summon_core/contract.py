@@ -33,8 +33,8 @@ from summon_core.gate import bisect_fault, merge_gate, reconcile_merge_claim, ru
 from summon_core.lease import pick_next_queued, release_leases, wip_counts
 from summon_core.mail import cancel_message, list_unread, pull_unread, send_message
 from summon_core.proc import (
-    birth_token_pid, is_process_alive, kill_pid_tree, linux_birth_is_prior_boot,
-    process_birth_token, stop_scope_unit, verify_descendants_dead,
+    birth_token_pid, containment_available, is_process_alive, kill_pid_tree,
+    linux_birth_is_prior_boot, process_birth_token, stop_scope_unit, verify_descendants_dead,
 )
 from summon_core.runner import reconcile_running_attempts, run_attempt
 from summon_core.store import MAX_MESSAGE_CHARS, Store, now_ms
@@ -419,6 +419,20 @@ def execute_task(
         run_cwd = base_cwd
         base_sha: str | None = None
 
+        needs_containment = bool(
+            write_mode or resume_ref or spec.get("resumable") or spec.get("live_steer")
+            or str(spec.get("permission") or "") not in ("", "read-only")
+        )
+        if sys.platform == "linux" and needs_containment and not containment_available():
+            msg = "Linux user systemd manager unavailable (systemd-run --user --scope required for write, resumable, live-steer, or session tasks)"
+            with store.tx() as conn:
+                conn.execute("UPDATE attempt SET ended = ?, error = 'containment_unavailable', phase = 'failed' WHERE id = ?", (now_ms(), attempt_id))
+                store.expire_attempt_controls(attempt_id, forward_steers_to_mail=True, conn=conn)
+                store.append_event("attempt.end", {"attempt_id": attempt_id, "error": "containment_unavailable"}, task_id=task_id, conn=conn)
+            release_leases(store, attempt_id)
+            final_st = _finish_attempt_state(store, task_id, attempt_id, "held", msg)
+            return compact("run", ok=False, task=task_id, state=final_st, summary=msg, reason="containment_unavailable")
+
         if write_mode:
             saved_wt = Path(task["worktree"]).resolve() if task.get("worktree") else None
             if saved_wt and saved_wt.exists():
@@ -516,8 +530,11 @@ def execute_task(
             store.record_task_session(task_id, sess_rec, worktree=str(run_cwd) if write_mode else None, dirty_files=d_files)
         if final_sid:
             model_extra["resume_ref"] = final_sid
+        if res.get("uncontained_fallback"):
+            model_extra["cleanup_verified"] = False
+            model_extra["uncontained_fallback"] = True
 
-        if res.get("cleanup_verified") is False:
+        if res.get("cleanup_verified") is False and not res.get("uncontained_fallback"):
             orig_err = res.get("error_kind") or "cleanup_unverified"
             unk_reason = f"cleanup_unverified: {orig_err}" if orig_err != "cleanup_unverified" else "cleanup_unverified"
             with store.tx() as conn:
@@ -566,6 +583,12 @@ def execute_task(
                     served_model=res.get("served_model"), served_vendor=res.get("served_vendor"),
                     proof=res.get("proof"), summary=res.get("summary") or ek,
                     log_path=res.get("log_path"), reason=ek, extra=model_extra or None,
+                )
+            if ek == "containment_unavailable":
+                final_st = _finalize_owned_task_state(store, task_id, attempt_id, "held", reason=ek)
+                return compact(
+                    "run", ok=False, task=task_id, state=final_st,
+                    summary=res.get("summary") or ek, reason=ek, extra=model_extra or None,
                 )
             final_st = _finalize_owned_task_state(store, task_id, attempt_id, "failed", reason=ek)
             return compact(
@@ -968,7 +991,6 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                 return compact("task", ok=True, task=tid, state="queued", summary=f"requeued t-{tid}")
             if action == "reconcile":
                 tid = int(args["title"])
-                confirm_dead = bool(args.get("confirm_dead"))
                 trow = store.get_task(tid)
                 if not trow:
                     return compact("task", ok=False, task=tid, summary=f"task {tid} not found")
@@ -979,12 +1001,9 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                 if trow["state"] != "unknown" and not has_merge_claim:
                     return compact("task", ok=False, task=tid, state=trow["state"], summary=f"t-{tid} is {trow['state']}, not unknown")
                 repo_cwd = Path(args.get("cwd") or Path.cwd()).resolve()
-                mc_st = reconcile_merge_claim(store, tid, repo_cwd, confirm_uncontained_dead=confirm_dead)
+                mc_st = reconcile_merge_claim(store, tid, repo_cwd)
                 if mc_st == "active":
-                    return compact(
-                        "task", ok=False, task=tid, state=trow["state"],
-                        summary=f"refused: merge in progress or unverified Git child for t-{tid} (for uncontained Linux without a scope, verify no Git/hook process survives and retry with --confirm-dead)",
-                    )
+                    return compact("task", ok=False, task=tid, state=trow["state"], summary=f"refused: merge in progress or unverified Git child for t-{tid}")
                 if mc_st == "unknown":
                     return compact("task", ok=False, task=tid, state=trow["state"],
                                    summary=f"refused: stranded merge claim for t-{tid} cannot be verified in this repository")
@@ -1033,10 +1052,10 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                     elif a["scope_unit"]:
                         stop_scope_unit(a["scope_unit"])
                     elif sys.platform == "linux" and a["pid"] and not prior_boot:
-                        if not verify_descendants_dead(a["pid"], a["birth"]) and not confirm_dead:
+                        if not verify_descendants_dead(a["pid"], a["birth"]):
                             return compact(
                                 "task", ok=False, task=tid, state="unknown",
-                                summary=f"refused: uncontained Linux attempt#{a['id']} for t-{tid} cannot prove escaped descendants dead without a systemd scope (wait for reboot, or verify no descendants remain and retry with --confirm-dead)",
+                                summary=f"refused: uncontained Linux attempt#{a['id']} for t-{tid} cannot prove escaped descendants dead without a systemd scope (wait for reboot)",
                             )
                 att = atts[0] if atts else None
                 new_st = "queued" if args.get("requeue") else "held"
@@ -1075,7 +1094,6 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                             "launch_state": att["launch_state"] if att else None,
                             "birth": att["birth"] if att else None,
                             "scope_unit": att["scope_unit"] if att else None,
-                            **({"operator_confirmed_dead": True} if confirm_dead else {}),
                         },
                         task_id=tid, conn=conn,
                     )

@@ -201,6 +201,17 @@ class ContainedProcess:
         return self.proc.pid
 
 
+def containment_available() -> bool:
+    """Return True iff OS-level full-tree containment is currently available."""
+    if sys.platform == "linux":
+        from summon_core import proc_linux
+
+        return bool(proc_linux.probe())
+    if _NT:
+        return bool(_JOB_AVAILABLE)
+    return True
+
+
 def spawn_contained(
     argv: list[str],
     *,

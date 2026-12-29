@@ -152,7 +152,7 @@ def test_doctor_reauth_and_dashboard_v1_security(tmp_path: Path) -> None:
     assert proc_darwin.process_birth_token(99999) is None or True
 
 
-def test_merge_gate_outside_tx_smoke(tmp_path: Path) -> None:
+def test_merge_gate_outside_tx_smoke(tmp_path: Path, verified_containment) -> None:
     repo = tmp_path / "rg"
     repo.mkdir()
     subprocess.run(["git", "init", "-b", "main", "-q"], cwd=repo, check=True)
@@ -256,7 +256,7 @@ def test_wave_a3_linux_boot_id_and_fail_closed(monkeypatch: pytest.MonkeyPatch) 
         assert proc_mod.kill_pid_tree(12345, "linux:12345:99:boot-aaa") is False
 
 
-def test_wave_a3_merge_claim_and_manual_reconcile(tmp_path: Path) -> None:
+def test_wave_a3_merge_claim_and_manual_reconcile(tmp_path: Path, verified_containment) -> None:
     import os
     from summon_core.contract import dispatch_verb
     from summon_core.proc import process_birth_token
@@ -382,7 +382,7 @@ def test_wave_a3_blocked_head_wave_refill(tmp_path: Path, monkeypatch: pytest.Mo
         assert st.get_task(t3)["state"] == "queued"
 
 
-def test_wave_a3_codex_inferred_proof_and_turnless_rate_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_wave_a3_codex_inferred_proof_and_turnless_rate_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verified_containment) -> None:
     import sys
     from summon_adapters.base import AuthStatus, StreamEvent, TurnCommand
     from summon_core.runner import run_attempt
@@ -575,7 +575,7 @@ def test_wave_a4_delayed_launcher_stop_and_boot_guard(monkeypatch: pytest.Monkey
 
 
 def test_wave_a4_failed_stop_pins_leases_and_dead_fin_and_missing_exe(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verified_containment,
 ) -> None:
     import sys
     from summon_adapters.base import AuthStatus, ParsedTurn, StreamEvent, TurnCommand
@@ -756,7 +756,10 @@ def test_wave_a4_pinned_merge_claim_and_reconcile_refusal(tmp_path: Path) -> Non
         st.set_task_state(t3, "unknown")
         st._conn.execute("INSERT INTO lease(resource, holder, fence, expires, indeterminate) VALUES ('wt:unksc', ?, 1, ?, 1)", (aid3, FAR_FUTURE_MS))
         st._conn.commit()
+        import summon_core.proc as proc_mod
         with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(proc_mod.sys, "platform", "linux")
+            mp.setattr(proc_mod, "_linux_boot_id", lambda: "b1")
             mp.setattr("summon_core.contract.sys.platform", "linux")
             mp.setattr("summon_core.contract.stop_scope_unit", lambda u, grace_s=2.0: False)
             mp.setattr("summon_core.contract.verify_descendants_dead", lambda pid, birth=None, **kw: False)
@@ -866,7 +869,7 @@ def test_wave_a5_unresolved_requeue_pre_pid_reconcile_and_repo_bound_merge_claim
 
 
 def test_wave_a6_live_codex_backpressure_preserves_all_completed_answers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verified_containment,
 ) -> None:
     import sys
     from summon_adapters.base import TurnCommand, TurnRequest
@@ -918,7 +921,7 @@ def test_wave_a6_live_codex_backpressure_preserves_all_completed_answers(
         assert "SECOND_ANSWER" in res["full_text"]
 
 
-def test_wave_a7_readonly_pre_pid_no_lease_windows_scope_and_surviving_git_child(tmp_path: Path) -> None:
+def test_wave_a7_readonly_pre_pid_no_lease_windows_scope_and_surviving_git_child(tmp_path: Path, verified_containment) -> None:
     import sys
     import summon_core.proc as proc_mod
     from summon_core.capacity import admit_and_reserve
@@ -1064,7 +1067,7 @@ def test_wave_a7_readonly_pre_pid_no_lease_windows_scope_and_surviving_git_child
 
 
 def test_wave_a8_dual_error_cleanup_uncontained_lease_and_early_notif_overflow(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verified_containment,
 ) -> None:
     import summon_core.proc as proc_mod
     from summon_adapters.base import AuthStatus, ParsedTurn, StreamEvent, TurnCommand, TurnRequest
@@ -1163,6 +1166,8 @@ def test_wave_a8_dual_error_cleanup_uncontained_lease_and_early_notif_overflow(
         st._conn.execute("UPDATE attempt SET scope_unit = 'summon-mm1.scope', supervisor = 'linux:999:1:boot-A', birth = 'linux:100:1:boot-A' WHERE id = ?", (a1["id"],))
         st._conn.commit()
         with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(proc_mod.sys, "platform", "linux")
+            mp.setattr(proc_mod, "_linux_boot_id", lambda: "boot-A")
             mp.setattr("summon_core.contract.sys.platform", "linux")
             mp.setattr("summon_core.contract.is_process_alive", lambda pid, birth=None: False)
             mp.setattr("summon_core.contract.stop_scope_unit", lambda u, grace_s=2.0: False)
@@ -1194,6 +1199,8 @@ def test_wave_a8_dual_error_cleanup_uncontained_lease_and_early_notif_overflow(
         st._conn.execute("UPDATE attempt SET scope_unit = 'summon-mm2.scope', supervisor = 'linux:999:1:boot-A', birth = 'linux:101:1:boot-A' WHERE id = ?", (a2["id"],))
         st._conn.commit()
         with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(proc_mod.sys, "platform", "linux")
+            mp.setattr(proc_mod, "_linux_boot_id", lambda: "boot-A")
             mp.setattr("summon_core.contract.sys.platform", "linux")
             mp.setattr("summon_core.contract.is_process_alive", lambda pid, birth=None: False)
             mp.setattr("summon_core.contract.stop_scope_unit", lambda u, grace_s=2.0: True)
@@ -1216,9 +1223,15 @@ def test_wave_a8_dual_error_cleanup_uncontained_lease_and_early_notif_overflow(
         dec3, aid3, _ = admit_and_reserve(st, t3, "dead:1", free_ram_mb=4096)
         assert dec3.action == "hold" and aid3 is None
         st._conn.execute("UPDATE task SET state = 'unknown' WHERE id = ?", (t3,))
-        st._conn.execute("UPDATE attempt SET scope_unit = NULL, supervisor = 'dead:999', birth = NULL WHERE id = ?", (a3["id"],))
+        st._conn.execute("UPDATE attempt SET scope_unit = 'summon-cx3.scope', supervisor = 'linux:999:1:boot-A', birth = 'linux:103:1:boot-A' WHERE id = ?", (a3["id"],))
         st._conn.commit()
-        assert dispatch_verb("task", {"action": "reconcile", "title": str(t3), "requeue": True, "cwd": str(repo)}, state_root=sr)["ok"] is True
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(proc_mod.sys, "platform", "linux")
+            mp.setattr(proc_mod, "_linux_boot_id", lambda: "boot-A")
+            mp.setattr("summon_core.contract.sys.platform", "linux")
+            mp.setattr("summon_core.contract.is_process_alive", lambda pid, birth=None: False)
+            mp.setattr("summon_core.contract.stop_scope_unit", lambda u, grace_s=2.0: True)
+            assert dispatch_verb("task", {"action": "reconcile", "title": str(t3), "requeue": True, "cwd": str(repo)}, state_root=sr)["ok"] is True
 
         # 4. File 20: after_stop={"mode":"fresh"} does NOT mask failed cleanup
         t4 = st.add_task({"title": "after_stop_race", "prompt": "p", "cwd": str(repo), "cli": "claude",
@@ -1290,6 +1303,9 @@ def test_wave_a8_dual_error_cleanup_uncontained_lease_and_early_notif_overflow(
             mp.setattr("summon_core.runner.stop_tree", lambda cp, grace_s=1.0: False)
             r5_ro = execute_task(st, t5_ro, sr)
         assert r5_ro["ok"] is True and r5_ro["state"] == "done"
+        assert r5_ro["cleanup_verified"] is False and r5_ro["uncontained_fallback"] is True
+        ev5_ro = json.loads(st.query_one("SELECT data_json FROM event WHERE task = ? AND kind = 'attempt.end' ORDER BY seq DESC LIMIT 1", (t5_ro,))["data_json"])
+        assert ev5_ro["cleanup_verified"] is False and ev5_ro["contained"] is False and ev5_ro["uncontained_fallback"] is True
 
         # 6. File 19 §1: early_notifs preserves 256 events and fails explicitly on event 257
         def _run_early(n_deltas: int) -> dict:
@@ -1326,15 +1342,15 @@ def test_wave_a8_dual_error_cleanup_uncontained_lease_and_early_notif_overflow(
         assert r_257["ok"] is False and r_257["error_kind"] == "early_notif_overflow"
 
 
-def test_wave_a9_after_reconcile_and_confirm_dead_recovery(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+def test_wave_a9_after_reconcile_prelaunch_containment_and_fallback_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verified_containment,
 ) -> None:
     import summon_core.proc as proc_mod
     from summon_adapters.base import AuthStatus, ParsedTurn, StreamEvent, TurnCommand, TurnRequest
     from summon_core.contract import dispatch_verb, execute_task
     from summon_core.gate import _repo_common_dir, merge_gate
     from summon_core.lease import FAR_FUTURE_MS
-    from summon_core.runner import reconcile_running_attempts
+    from summon_core.runner import reconcile_running_attempts, run_attempt
 
     repo = tmp_path / "r_a9"
     nogit = tmp_path / "nogit_a9"
@@ -1370,9 +1386,43 @@ def test_wave_a9_after_reconcile_and_confirm_dead_recovery(
         def probe_auth(self, account_home=None): return AuthStatus("authenticated", "ok")
         def probe_quota(self, account_home=None): return []
 
+    class _LateSessionStub:
+        name = "claude"
+        supports_read_only = True
+        isolation_level = "verified"
+        home_env_var = "CLAUDE_CONFIG_DIR"
+        steer_mode = "none"
+        def build_command(self, req: TurnRequest) -> TurnCommand:
+            ev = {"type": "result", "result": "OK", "model": "m-ok", "session_id": "s-late-1"}
+            return TurnCommand(argv=[sys.executable, "-c", f"import json; print(json.dumps({ev!r}), flush=True)"])
+        def parse_output(self, stdout: str, stderr: str, exit_code: int) -> ParsedTurn:
+            return ParsedTurn(ok=True, text="OK", summary="OK", served_model="m-ok", served_vendor="anthropic", proof="reported", session_id="s-late-1")
+        def probe_auth(self, account_home=None): return AuthStatus("authenticated", "ok")
+        def probe_quota(self, account_home=None): return []
+
+    class _CodexInitFailNoSessStub:
+        name = "codex"
+        supports_read_only = True
+        isolation_level = "verified"
+        home_env_var = "CODEX_HOME"
+        steer_mode = "live"
+        def build_command(self, req: TurnRequest) -> TurnCommand:
+            script = (
+                "import json,sys\n"
+                "raw=sys.stdin.readline()\n"
+                "msg=json.loads(raw)\n"
+                "print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'error':{'code':-32000,'message':'init boom'}}),flush=True)\n"
+            )
+            return TurnCommand(argv=[sys.executable, "-c", script], keep_stdin_open=True, transport="codex_app_server")
+        def parse_output(self, stdout: str, stderr: str, exit_code: int) -> ParsedTurn:
+            return ParsedTurn(ok=False, text="", summary="init boom", error_kind="provider_error")
+        def probe_auth(self, account_home=None): return AuthStatus("authenticated", "ok")
+        def probe_quota(self, account_home=None): return []
+
     sr = tmp_path / "sr_a9"
     with open_store(sr) as st:
         st.upsert_account("a1", "claude", "default:claude", slots=1, auth="authenticated")
+        st.upsert_account("cx", "codex", "default:codex", slots=1, auth="authenticated")
         monkeypatch.setattr("summon_core.contract.probe_cli_default_model", lambda _c, _h: {"model": None})
 
         # Part 1 (File 24): attempt 1 reconciled -> attempt 2 finishes to done -> later requeue succeeds!
@@ -1423,18 +1473,68 @@ def test_wave_a9_after_reconcile_and_confirm_dead_recovery(
         ref3 = dispatch_verb("task", {"action": "requeue", "title": str(last_tid), "cwd": str(repo)}, state_root=sr)
         assert ref3["ok"] is False and f"attempt#{aid3}" in ref3["summary"]
 
-        # Part 2 (File 23): Uncontained Linux merge:<tid> claim with --confirm-dead
-        t_mc = st.add_task({"title": "mc_uncont", "prompt": "p", "write": True, "cwd": str(repo)})
+        # Part 2 (File 25): Pre-launch containment check on Linux without user manager
+        real_spawn = proc_mod.spawn_contained
+        def _spawn_uncont(*a, **k):
+            cp = real_spawn(*a, **k)
+            cp.contained = False
+            cp.scope_unit = None
+            return cp
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("summon_core.contract.sys.platform", "linux")
+            mp.setattr("summon_core.contract.containment_available", lambda: False)
+            mp.setattr("summon_core.runner.sys.platform", "linux")
+            mp.setattr("summon_core.runner.containment_available", lambda: False)
+            mp.setattr("summon_core.gate.sys.platform", "linux")
+            mp.setattr("summon_core.gate.containment_available", lambda: False)
+            mp.setattr("summon_core.runner.get_adapter", lambda _n: _OkStub())
+            mp.setattr("summon_core.runner.spawn_contained", _spawn_uncont)
+            mp.setattr("summon_core.runner.stop_tree", lambda cp, grace_s=1.0: False)
+
+            for label, extra_spec in (
+                ("wr", {"write": True}),
+                ("res", {"resumable": True}),
+                ("ls", {"live_steer": True}),
+                ("sref", {"resume_ref": "s-1"}),
+            ):
+                tw = st.add_task({"title": f"nocont_{label}", "prompt": "p", "cwd": str(repo), "cli": "claude", "account": "a1", **extra_spec})
+                rw = execute_task(st, tw, sr)
+                assert rw["ok"] is False and rw["state"] == "held" and rw["reason"] == "containment_unavailable"
+                assert st.get_task(tw).get("worktree") is None
+
+            ac1 = next(a for a in st.list_accounts() if a["alias"] == "a1")
+            t_dir = st.add_task({"title": "direct_wr", "prompt": "p", "cwd": str(repo)})
+            rd = run_attempt(st, t_dir, ac1, "p", repo, sr / "logs", permission="write")
+            assert rd["ok"] is False and rd["error_kind"] == "containment_unavailable"
+
+            t_mg = st.add_task({"title": "mg_nocont", "prompt": "p", "write": True, "cwd": str(repo)})
+            a_mg = int(st._conn.execute("INSERT INTO attempt(task, account, head, ended, started, ruling_rev) VALUES (?, 'a1', ?, 1, 1, 0)", (t_mg, new_sha)).lastrowid)
+            st.set_task_state(t_mg, "ready", head=new_sha)
+            st._conn.execute("INSERT INTO gate_receipt(attempt, stage, sha, argv_json, exit_code, log_sha256, at, ruling_rev) VALUES (?, 'head_green', ?, '[]', 0, 'ok', 1, 0)", (a_mg, new_sha))
+            st._conn.commit()
+            mg_no = merge_gate(st, t_mg, repo, sr, target_branch="main")
+            assert mg_no["ok"] is False and "containment_unavailable" in mg_no["reason"]
+            assert st.query_one("SELECT 1 FROM lease WHERE resource = ?", (f"merge:{t_mg}",)) is None
+
+            # Plain non-leased read-only still succeeds with truthful uncontained evidence!
+            t_ro = st.add_task({"title": "ro_nocont", "prompt": "p", "cwd": str(repo), "cli": "claude", "account": "a1"})
+            r_ro = execute_task(st, t_ro, sr)
+            assert r_ro["ok"] is True and r_ro["state"] == "done"
+            assert r_ro["cleanup_verified"] is False and r_ro["uncontained_fallback"] is True
+
+        # Stranded merge:<tid> claim reconciliation remains conservative on same-boot uncontained Linux, succeeds on prior boot / verified scope
+        t_mc = st.add_task({"title": "mc_recon", "prompt": "p", "write": True, "cwd": str(repo)})
         a_mc = int(st._conn.execute("INSERT INTO attempt(task, account, head, ended, started) VALUES (?, 'a1', ?, 1, 1)", (t_mc, new_sha)).lastrowid)
         st.set_task_state(t_mc, "ready", head=new_sha)
-        def _pin_claim(scope_u: str | None, sup_tok: str = "linux:999:1:boot-NOW"):
+        def _pin(scope_u: str | None, birth_tok: str):
             fm = st.append_event(
                 "merge.claim",
                 {
                     "ref_name": "refs/heads/main", "target_branch": "main",
-                    "old_target": old_sha, "new_sha": new_sha, "supervisor": sup_tok,
+                    "old_target": old_sha, "new_sha": new_sha, "supervisor": birth_tok,
                     "repo_cwd": str(repo.resolve()), "git_common_dir": _repo_common_dir(repo),
-                    "git_pid": 12345, "git_birth": "linux:12345:1:boot-NOW",
+                    "git_pid": 12345, "git_birth": birth_tok,
                     "git_scope_unit": scope_u, "git_contained": bool(scope_u),
                 },
                 task_id=t_mc,
@@ -1442,84 +1542,59 @@ def test_wave_a9_after_reconcile_and_confirm_dead_recovery(
             st._conn.execute("DELETE FROM lease WHERE resource = ?", (f"merge:{t_mc}",))
             st._conn.execute("INSERT INTO lease(resource, holder, fence, expires, indeterminate) VALUES (?, ?, ?, ?, 1)", (f"merge:{t_mc}", a_mc, fm, FAR_FUTURE_MS))
             st._conn.commit()
-
-        _pin_claim(None)
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(proc_mod.sys, "platform", "linux")
             mp.setattr(proc_mod, "_linux_boot_id", lambda: "boot-NOW")
             mp.setattr("summon_core.gate.sys.platform", "linux")
             mp.setattr("summon_core.gate.is_process_alive", lambda pid, birth=None: False)
-            mp.setattr("summon_core.gate.stop_scope_unit", lambda u, grace_s=2.0: False)
-            assert merge_gate(st, t_mc, repo, sr, target_branch="main")["ok"] is False
+            mp.setattr("summon_core.gate.stop_scope_unit", lambda u, grace_s=2.0: True)
+            _pin(None, "linux:999:1:boot-NOW")
             assert dispatch_verb("task", {"action": "reconcile", "title": str(t_mc), "cwd": str(repo)}, state_root=sr)["ok"] is False
-            assert dispatch_verb("task", {"action": "reconcile", "title": str(t_mc), "confirm_dead": True, "cwd": str(nogit)}, state_root=sr)["ok"] is False
             assert st.query_one("SELECT 1 FROM lease WHERE resource = ?", (f"merge:{t_mc}",)) is not None
-
-            # Live supervisor still refuses even with --confirm-dead
-            _pin_claim(None, sup_tok="linux:555:1:boot-NOW")
-            mp.setattr("summon_core.gate.is_process_alive", lambda pid, birth=None: pid == 555)
-            assert dispatch_verb("task", {"action": "reconcile", "title": str(t_mc), "confirm_dead": True, "cwd": str(repo)}, state_root=sr)["ok"] is False
-
-            # Scoped Linux merge claim with unverified scope still refuses even with --confirm-dead
-            mp.setattr("summon_core.gate.is_process_alive", lambda pid, birth=None: False)
-            _pin_claim("summon-sc.scope")
-            assert dispatch_verb("task", {"action": "reconcile", "title": str(t_mc), "confirm_dead": True, "cwd": str(repo)}, state_root=sr)["ok"] is False
-
-            # Uncontained claim in right repo at old_sha succeeds with --confirm-dead -> rolled_back
-            _pin_claim(None)
-            ok_rb = dispatch_verb("task", {"action": "reconcile", "title": str(t_mc), "confirm_dead": True, "cwd": str(repo)}, state_root=sr)
+            _pin("summon-mc.scope", "linux:999:1:boot-NOW")
+            ok_rb = dispatch_verb("task", {"action": "reconcile", "title": str(t_mc), "cwd": str(repo)}, state_root=sr)
             assert ok_rb["ok"] is True and ok_rb["state"] == "ready"
             assert st.query_one("SELECT 1 FROM lease WHERE resource = ?", (f"merge:{t_mc}",)) is None
-            ev_rb = json.loads(st.query_one("SELECT data_json FROM event WHERE task = ? AND kind = 'merge.reconciled' ORDER BY seq DESC LIMIT 1", (t_mc,))["data_json"])
-            assert ev_rb["outcome"] == "rolled_back" and ev_rb.get("operator_confirmed_dead") is True
-
-            # Advance ref to new_sha, re-pin uncontained claim -> committed -> done
             subprocess.run(["git", "update-ref", "refs/heads/main", new_sha, old_sha], cwd=repo, check=True)
-            _pin_claim(None)
-            ok_cm = dispatch_verb("task", {"action": "reconcile", "title": str(t_mc), "confirm_dead": True, "cwd": str(repo)}, state_root=sr)
+            _pin(None, "linux:999:1:boot-OLD")
+            ok_cm = dispatch_verb("task", {"action": "reconcile", "title": str(t_mc), "cwd": str(repo)}, state_root=sr)
             assert ok_cm["ok"] is True and ok_cm["state"] == "done"
             assert st.query_one("SELECT 1 FROM lease WHERE resource = ?", (f"merge:{t_mc}",)) is None
-            ev_cm = json.loads(st.query_one("SELECT data_json FROM event WHERE task = ? AND kind = 'merge.reconciled' ORDER BY seq DESC LIMIT 1", (t_mc,))["data_json"])
-            assert ev_cm["outcome"] == "committed" and ev_cm.get("operator_confirmed_dead") is True
 
-        # Part 3 (File 21): Uncontained Linux worker attempt with --confirm-dead
-        t_wk = st.add_task({"title": "wk_uncont", "prompt": "p", "cwd": str(repo)})
-        a_wk = int(st._conn.execute(
-            "INSERT INTO attempt(task, account, started, ended, pid, birth, supervisor, scope_unit, phase) "
-            "VALUES (?, 'a1', 1, 2, 102, 'linux:102:1:boot-NOW', 'linux:999:1:boot-NOW', NULL, 'cleanup_unverified')",
-            (t_wk,),
-        ).lastrowid)
-        st.set_task_state(t_wk, "unknown")
-        st._conn.execute("INSERT INTO lease(resource, holder, fence, expires, indeterminate) VALUES ('session:claude:s-wk', ?, 1, ?, 1)", (a_wk, FAR_FUTURE_MS))
-        st._conn.commit()
+        # Part 3 (File 26): Truthful cleanup_verified=False evidence on uncontained Codex init failure & late parsed session_id
+        def _stop_uncont(cp, grace_s=1.0):
+            try:
+                cp.proc.wait(timeout=2.0)
+            except Exception:
+                cp.proc.kill()
+                cp.proc.wait(timeout=2.0)
+            return False
+        t_cx = st.add_task({"title": "cx_ev", "prompt": "p", "cwd": str(repo), "cli": "codex", "account": "cx"})
+        acx = next(a for a in st.list_accounts() if a["alias"] == "cx")
         with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(proc_mod.sys, "platform", "linux")
-            mp.setattr(proc_mod, "_linux_boot_id", lambda: "boot-NOW")
-            mp.setattr("summon_core.contract.sys.platform", "linux")
-            mp.setattr("summon_core.contract.verify_descendants_dead", lambda pid, birth=None, **kw: False)
-            mp.setattr("summon_core.contract.stop_scope_unit", lambda u, grace_s=2.0: False)
-            mp.setattr("summon_core.contract.is_process_alive", lambda pid, birth=None: False)
-            assert dispatch_verb("task", {"action": "reconcile", "title": str(t_wk), "requeue": True, "cwd": str(repo)}, state_root=sr)["ok"] is False
+            mp.setattr("summon_core.runner.get_adapter", lambda _n: _CodexInitFailNoSessStub())
+            mp.setattr("summon_core.live_codex.spawn_contained", _spawn_uncont)
+            mp.setattr("summon_core.live_codex.stop_tree", _stop_uncont)
+            rcx = run_attempt(st, t_cx, acx, "p", repo, sr / "logs")
+        assert rcx["ok"] is False and rcx["error_kind"] == "provider_error"
+        assert rcx["cleanup_verified"] is False and rcx["contained"] is False and rcx["uncontained_fallback"] is True
+        ev_cx = json.loads(st.query_one("SELECT data_json FROM event WHERE task = ? AND kind = 'attempt.end' ORDER BY seq DESC LIMIT 1", (t_cx,))["data_json"])
+        assert ev_cx["cleanup_verified"] is False and ev_cx["contained"] is False and ev_cx["uncontained_fallback"] is True
+        assert ev_cx["phase"] == "failed"
 
-            # Live child PID refuses even with --confirm-dead
-            mp.setattr("summon_core.contract.is_process_alive", lambda pid, birth=None: pid == 102)
-            mp.setattr("summon_core.contract.kill_pid_tree", lambda *a, **k: False)
-            assert dispatch_verb("task", {"action": "reconcile", "title": str(t_wk), "requeue": True, "confirm_dead": True, "cwd": str(repo)}, state_root=sr)["ok"] is False
-
-            # Scoped attempt with unverified scope refuses even with --confirm-dead
-            mp.setattr("summon_core.contract.is_process_alive", lambda pid, birth=None: False)
-            st._conn.execute("UPDATE attempt SET scope_unit = 'summon-sc.scope' WHERE id = ?", (a_wk,))
-            st._conn.commit()
-            assert dispatch_verb("task", {"action": "reconcile", "title": str(t_wk), "requeue": True, "confirm_dead": True, "cwd": str(repo)}, state_root=sr)["ok"] is False
-
-            # Uncontained attempt with dead supervisor & dead child succeeds with --confirm-dead
-            st._conn.execute("UPDATE attempt SET scope_unit = NULL WHERE id = ?", (a_wk,))
-            st._conn.commit()
-            ok_wk = dispatch_verb("task", {"action": "reconcile", "title": str(t_wk), "requeue": True, "confirm_dead": True, "cwd": str(repo)}, state_root=sr)
-            assert ok_wk["ok"] is True and ok_wk["state"] == "queued"
-            assert st.query_one("SELECT 1 FROM lease WHERE holder = ?", (a_wk,)) is None
-            ev_wk = json.loads(st.query_one("SELECT data_json FROM event WHERE task = ? AND kind = 'task.reconciled' ORDER BY seq DESC LIMIT 1", (t_wk,))["data_json"])
-            assert ev_wk.get("operator_confirmed_dead") is True
+        t_ls = st.add_task({"title": "late_sess", "prompt": "p", "cwd": str(repo), "cli": "claude", "account": "a1"})
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("summon_core.runner.get_adapter", lambda _n: _LateSessionStub())
+            mp.setattr("summon_core.runner.spawn_contained", _spawn_uncont)
+            mp.setattr("summon_core.runner.stop_tree", lambda cp, grace_s=1.0: False)
+            rls = execute_task(st, t_ls, sr)
+        assert rls["ok"] is False and rls["state"] == "unknown"
+        a_ls = st.query_one("SELECT id, phase FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1", (t_ls,))
+        assert a_ls["phase"] == "cleanup_unverified"
+        l_ls = st.query_one("SELECT resource, indeterminate FROM lease WHERE holder = ?", (a_ls["id"],))
+        assert l_ls is not None and l_ls["resource"] == "session:claude:s-late-1" and int(l_ls["indeterminate"]) == 1
+        ev_ls = json.loads(st.query_one("SELECT data_json FROM event WHERE task = ? AND kind = 'attempt.end' ORDER BY seq DESC LIMIT 1", (t_ls,))["data_json"])
+        assert ev_ls["cleanup_verified"] is False and ev_ls["contained"] is False and ev_ls["uncontained_fallback"] is False
 
 
 

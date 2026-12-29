@@ -56,7 +56,7 @@ def _make_buggy_repo(repo: Path) -> None:
     subprocess.run(["git", "commit", "-m", "buggy"], cwd=repo, check=True, capture_output=True)
 
 
-def test_end_to_end_run_write_check_red_first(tmp_path: Path) -> None:
+def test_end_to_end_run_write_check_red_first(tmp_path: Path, verified_containment) -> None:
     register_adapter(_MockFixAdapter())
     repo = tmp_path / "repo"
     state = tmp_path / "state"
@@ -98,7 +98,7 @@ def test_unchecked_read_only_ends_done(tmp_path: Path) -> None:
         assert res["gate_passed"] is None
 
 
-def test_red_first_fails_when_base_already_passes(tmp_path: Path) -> None:
+def test_red_first_fails_when_base_already_passes(tmp_path: Path, verified_containment) -> None:
     register_adapter(_MockFixAdapter())
     repo = tmp_path / "repo"
     state = tmp_path / "state"

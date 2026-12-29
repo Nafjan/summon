@@ -141,7 +141,7 @@ def test_indeterminate_lease_never_reclaimed_and_expired_renew_rejected(tmp_path
         assert acquire_lease(st, "host:prod", a2) is None  # STILL locked!
 
 
-def test_prospective_merge_updates_target_ref_and_bisect_attributes_fault(tmp_path: Path) -> None:
+def test_prospective_merge_updates_target_ref_and_bisect_attributes_fault(tmp_path: Path, verified_containment) -> None:
     repo = tmp_path / "repo"
     state = tmp_path / "state"
     base_sha = _init_repo(repo)

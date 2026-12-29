@@ -106,7 +106,7 @@ def test_liveness_open_tool_grace() -> None:
     assert lt.check(now=610.0) == "silence_timeout" or lt.check(now=625.0) == "silence_timeout"
 
 
-def test_live_stdin_steer_interrupt_session_lock_and_first_event_mismatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_live_stdin_steer_interrupt_session_lock_and_first_event_mismatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verified_containment) -> None:
     class _LiveStub:
         name = "claude"
         supports_read_only = True
@@ -203,7 +203,7 @@ def test_live_stdin_steer_interrupt_session_lock_and_first_event_mismatch(tmp_pa
         assert r_busy["ok"] is False and r_busy["error_kind"] == "session_busy"
 
 
-def test_codex_app_server_mock_live_steer_and_refusal(tmp_path: Path) -> None:
+def test_codex_app_server_mock_live_steer_and_refusal(tmp_path: Path, verified_containment) -> None:
     server_py = tmp_path / "mock_codex.py"
     server_py.write_text(
         "import json,sys\n"
@@ -360,7 +360,7 @@ def test_review_closure_liveness_adapters_and_exit0_empty() -> None:
     assert xad.parse_output("", "", 0).error_kind == "no_result_event"
 
 
-def test_review_closure_ruling_rev_cancel_and_blocked_stdin(tmp_path: Path) -> None:
+def test_review_closure_ruling_rev_cancel_and_blocked_stdin(tmp_path: Path, verified_containment) -> None:
     from summon_core.gate import merge_gate, why_claim, create_claim
     from summon_core.proc import is_process_alive
 
@@ -500,7 +500,7 @@ def test_concurrent_read_only_council_and_writer_interrupt_grace(tmp_path: Path,
     assert all(o["ok"] for o in outs)
 
 
-def test_batch_ab_merge_gate_ruling_ack_reply_and_queue_control(tmp_path: Path) -> None:
+def test_batch_ab_merge_gate_ruling_ack_reply_and_queue_control(tmp_path: Path, verified_containment) -> None:
     from summon_core.gate import merge_gate
 
     repo = tmp_path / "r_ab"
@@ -566,7 +566,7 @@ def test_batch_ab_merge_gate_ruling_ack_reply_and_queue_control(tmp_path: Path) 
         assert g_out["ok"] is True and st.get_task(t_g)["state"] == "ready"
 
 
-def test_batch_ab_codex_foreign_turn_started_truncated_and_late_drain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_batch_ab_codex_foreign_turn_started_truncated_and_late_drain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verified_containment) -> None:
     # 1. Foreign turn/started after turn_started_ack + missing turnId notification ignored
     srv = tmp_path / "mock_foreign_turn.py"
     srv.write_text(
@@ -653,7 +653,7 @@ def test_batch_ab_codex_foreign_turn_started_truncated_and_late_drain(tmp_path: 
         assert boom["ok"] is False and "boom" in boom["error"]
 
 
-def test_batch_ab_after_stop_resume_home_kill_birth_and_paid_consent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_batch_ab_after_stop_resume_home_kill_birth_and_paid_consent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verified_containment) -> None:
     from summon_core.proc import kill_pid_tree
     from summon_core.runner import reconcile_running_attempts
 
@@ -723,7 +723,7 @@ def test_batch_ab_after_stop_resume_home_kill_birth_and_paid_consent(tmp_path: P
         assert r_pc["state"] == "held"
 
 
-def test_r4_closure_all_remaining_astra_items(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_r4_closure_all_remaining_astra_items(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verified_containment) -> None:
     import sqlite3
     from summon_core.contract import _finalize_owned_task_state
     from summon_core.gate import merge_gate
@@ -961,7 +961,7 @@ def test_r4_closure_all_remaining_astra_items(tmp_path: Path, monkeypatch: pytes
     assert cb["ok"] is False and "child boom" in cb.get("error", "")
 
 
-def test_r5_closure_last_seven_astra_items(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_r5_closure_last_seven_astra_items(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verified_containment) -> None:
     import os
     import sqlite3
     import summon_core.proc as proc_mod
