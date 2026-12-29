@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from functools import lru_cache
@@ -29,18 +30,18 @@ def _standalone(exe: str) -> bool:
     try:
         stat = os.stat(exe)
         return _supports_standalone(exe, stat.st_mtime_ns, stat.st_size)
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return False
 
 
 @lru_cache(maxsize=16)
 def _supports_standalone(exe: str, mtime_ns: int, size: int) -> bool:
     """OpenCode 2 replaces --pure/--dir and --variant with a private server and #variant."""
-    try:
-        proc = subprocess.run([exe, "run", "--help"], capture_output=True, timeout=6, **run_flags())
-    except subprocess.TimeoutExpired:
-        return False
-    return b"--standalone" in proc.stdout + proc.stderr and b"--pure" not in proc.stdout + proc.stderr
+    proc = subprocess.run([exe, "run", "--help"], capture_output=True, timeout=6, **run_flags())
+    if proc.returncode:
+        raise OSError("OpenCode capability probe failed")
+    help_text = proc.stdout + proc.stderr
+    return b"--standalone" in help_text and b"--pure" not in help_text
 
 
 def _permission_json(permission: str) -> str:
@@ -91,6 +92,9 @@ class OpenCodeAdapter:
             "OPENCODE_DISABLE_EXTERNAL_SKILLS": "1",
             "OPENCODE_DISABLE_CLAUDE_CODE": "1",
         }
+        if standalone:
+            # v2 ignores OPENCODE_PERMISSION. Override inherited inline settings.
+            env["OPENCODE_CONFIG_CONTENT"] = json.dumps({"permission": json.loads(env["OPENCODE_PERMISSION"])})
         if req.account_home:
             base = Path(req.account_home)
             env["XDG_CONFIG_HOME"] = str(base / "config")
@@ -131,6 +135,7 @@ class OpenCodeAdapter:
         usage: dict[str, Any] = {}
         is_err = exit_code != 0
         complete = False
+        errors = [stderr]
 
         for line in stdout.splitlines():
             s = line.strip()
@@ -158,18 +163,25 @@ class OpenCodeAdapter:
                 usage = part["tokens"]
             if ev.get("type") == "error":
                 is_err = True
+                error = ev.get("error")
+                if isinstance(error, dict):
+                    data = error.get("data") if isinstance(error.get("data"), dict) else {}
+                    errors.extend(str(v) for v in (error.get("name"), error.get("message"),
+                                                   data.get("message"), data.get("statusCode")) if v)
+                else:
+                    errors.append(str(error or ev.get("message") or ""))
 
         full_text = "".join(text_parts).strip()
         err_kind = None
         if is_err:
-            low = f"{stdout}\n{stderr}".lower()
-            if "auth" in low or "api key" in low or "401" in low:
+            low = "\n".join(errors).lower()
+            if re.search(r"\b(?:auth|authentication|unauthorized|401)\b|invalid api key|providerautherror", low):
                 err_kind = "auth_expired"
-            elif "429" in low or "rate limit" in low or "quota" in low:
+            elif re.search(r"\b429\b", low) or "rate limit" in low or "quota" in low:
                 err_kind = "rate_limited"
             else:
                 err_kind = "provider_error"
-        elif not complete:
+        elif not complete or not full_text:
             err_kind = "no_result_event"
         return ParsedTurn(
             ok=err_kind is None, text=full_text, summary=truncate_summary(full_text or stderr or err_kind or ""),

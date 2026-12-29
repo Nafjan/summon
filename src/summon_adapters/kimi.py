@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from typing import Any
@@ -43,7 +44,8 @@ class KimiAdapter:
             raise ValueError(f"unsupported kimi permission tier: {req.permission!r}")
         if model:
             argv.extend(["-m", model])
-        # Prompt mode rejects --yolo and --auto. A bare dash is a literal prompt.
+        # Kimi 2.11.1 prompt mode rejects --yolo and --auto. Both tiers can run
+        # shell commands. Isolate the worktree externally. "-" is a literal prompt.
         argv.extend(["-p", "--stdin"])
         env = {self.home_env_var: req.account_home or None, "KIMI_SHARE_DIR": req.account_home or None}
         return TurnCommand(argv=argv, env=env, stdin_text=req.prompt)
@@ -61,9 +63,10 @@ class KimiAdapter:
         sid = str(ev["session_id"]) if isinstance(ev.get("session_id"), str) and ev["session_id"] else None
         model = ev.get("model").strip() if isinstance(ev.get("model"), str) and ev["model"].strip() else None
         if ev.get("is_error") or ev.get("type") == "error" or str(ev.get("status", "")).lower() in ("error", "failed", "interrupted"):
-            return StreamEvent("error", session_id=sid, model=model, is_error=True, error_kind="provider_error")
+            return StreamEvent("error", session_id=sid, model=model, is_error=True, error_kind="provider_error",
+                               text=str(ev.get("message") or ev.get("error") or ""))
         if ev.get("role") == "assistant" and isinstance(ev.get("content"), str):
-            return StreamEvent("text", session_id=sid, model=model, text=ev["content"])
+            return StreamEvent("text", session_id=sid, model=model, text=ev["content"], subtype="assistant")
         if ev.get("type") == "session.resume_hint" and sid:
             return StreamEvent("result", session_id=sid, model=model)
         if isinstance(ev.get("result"), str):
@@ -81,6 +84,7 @@ class KimiAdapter:
         usage: dict[str, Any] = {}
         is_err = exit_code != 0
         complete = False
+        errors = [stderr]
         for line in stdout.splitlines():
             event = self.parse_event(line)
             if event is None:
@@ -88,7 +92,11 @@ class KimiAdapter:
             sid = event.session_id or sid
             served_model = event.model or served_model
             is_err |= event.is_error
+            if event.is_error:
+                errors.append(event.text or "")
             if event.kind == "text":
+                if event.subtype == "assistant" and parts:
+                    parts.append("\n")
                 parts.append(event.text or "")
                 complete = False
             elif event.kind == "result":
@@ -100,10 +108,10 @@ class KimiAdapter:
         full_text = "".join(parts).strip()
         err_kind = None
         if is_err:
-            low = f"{stdout}\n{stderr}".lower()
-            if "login" in low or "auth" in low or "401" in low:
+            low = "\n".join(errors).lower()
+            if re.search(r"\b(?:login|auth|authentication|unauthorized|401)\b|invalid api key", low):
                 err_kind = "auth_expired"
-            elif "429" in low or "quota" in low or "rate limit" in low:
+            elif re.search(r"\b429\b", low) or "quota" in low or "rate limit" in low:
                 err_kind = "rate_limited"
             else:
                 err_kind = "provider_error"

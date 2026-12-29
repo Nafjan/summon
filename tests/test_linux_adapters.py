@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import signal
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -82,6 +87,20 @@ def test_interrupted_stream_fails_even_when_process_exits_zero(cli: str, event: 
 def test_process_sigint_fails(cli: str) -> None:
     turn = get_adapter(cli).parse_output("", "", -signal.SIGINT)
     assert turn.ok is False
+    assert turn.error_kind
+
+
+@pytest.mark.parametrize(
+    ("cli", "terminal"),
+    [
+        ("agy", {"event": "result", "result": {"status": "SUCCESS", "response": ""}}),
+        ("opencode", {"type": "step_finish", "part": {"type": "step-finish", "reason": "stop"}}),
+        ("kimi", {"role": "meta", "type": "session.resume_hint", "session_id": "example-session"}),
+    ],
+)
+def test_completed_turn_without_answer_fails(cli: str, terminal: dict) -> None:
+    turn = get_adapter(cli).parse_output(json.dumps(terminal), "", 0)
+    assert not turn.ok
     assert turn.error_kind
 
 
@@ -174,6 +193,37 @@ def test_agy_step_after_success_requires_another_result() -> None:
     assert turn.error_kind == "no_result_event"
 
 
+@pytest.mark.parametrize(("state", "kind"), [("ACTIVE", "tool_start"), ("DONE", "tool_end")])
+def test_agy_stream_shows_open_and_closed_tool(state: str, kind: str) -> None:
+    line = json.dumps({
+        "event": "step_update",
+        "step_update": {
+            "conversation_id": "example-session",
+            "step_index": 1,
+            "state": state,
+            "step_type": "tool",
+            "tool_name": "example-tool",
+        },
+    })
+    event = get_adapter("agy").parse_event(line)
+    assert event is not None
+    assert event.kind == kind
+    assert event.session_id == "example-session"
+    assert event.tool_name == "example-tool"
+
+
+def test_agy_nested_init_reports_model() -> None:
+    line = json.dumps({"event": "init", "init": {"model": "example-model"}})
+    adapter = get_adapter("agy")
+    event = adapter.parse_event(line)
+    assert event is not None and event.kind == "init"
+    assert event.model == "example-model"
+    turn = adapter.parse_output(line, "", 0)
+    assert not turn.ok
+    assert turn.served_model == "example-model"
+    assert turn.proof == "reported"
+
+
 def test_codex_reports_effort_from_terminal_event() -> None:
     line = json.dumps({
         "type": "turn.completed",
@@ -234,6 +284,42 @@ def test_kimi_session_resume_hint_keeps_metadata_out_of_answer() -> None:
     assert not event.text
 
 
+def test_kimi_separates_assistant_messages_with_newline() -> None:
+    messages = [
+        {"role": "assistant", "content": "First."},
+        {"role": "assistant", "content": "Second."},
+        {"role": "meta", "type": "session.resume_hint", "session_id": "example-session"},
+    ]
+    turn = get_adapter("kimi").parse_output("\n".join(map(json.dumps, messages)), "", 0)
+    assert turn.ok
+    assert turn.text == "First.\nSecond."
+
+
+@pytest.mark.parametrize("cli", ["opencode", "kimi"])
+@pytest.mark.parametrize("metadata", ["author", 1_700_000_000_401, 1_700_000_000_429])
+def test_provider_error_ignores_unrelated_stream_metadata(cli: str, metadata: str | int) -> None:
+    output = [
+        {"type": "text", "part": {"type": "text", "text": str(metadata)}},
+        {
+            "type": "error",
+            "timestamp": metadata,
+            "error": {"name": "APIError", "data": {"message": "Provider overloaded"}},
+            "message": "Provider overloaded",
+        },
+    ]
+    turn = get_adapter(cli).parse_output("\n".join(map(json.dumps, output)), "", 0)
+    assert not turn.ok
+    assert turn.error_kind == "provider_error"
+
+
+@pytest.mark.parametrize("cli", ["opencode", "kimi"])
+@pytest.mark.parametrize(("stderr", "kind"), [("HTTP 401", "auth_expired"), ("HTTP 429", "rate_limited")])
+def test_provider_error_keeps_explicit_http_status(cli: str, stderr: str, kind: str) -> None:
+    turn = get_adapter(cli).parse_output("", stderr, 1)
+    assert not turn.ok
+    assert turn.error_kind == kind
+
+
 def test_opencode_standalone_command(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("summon_adapters.opencode._standalone", lambda _: True)
     command = get_adapter("opencode").build_command(
@@ -243,6 +329,90 @@ def test_opencode_standalone_command(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "--standalone" in args
     assert not {"--pure", "--dir", "--variant"}.intersection(args)
     assert args[args.index("--model") + 1] == "provider/model#low"
+
+
+def test_opencode_retries_help_after_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    exe = str(tmp_path / "opencode")
+    Path(exe).touch()
+    calls = []
+
+    def run(argv: list[str], **kwargs) -> subprocess.CompletedProcess:
+        calls.append(argv)
+        if len(calls) == 1:
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return subprocess.CompletedProcess(argv, 0, stdout=b"--standalone", stderr=b"")
+
+    monkeypatch.setattr("summon_adapters.opencode.shutil.which", lambda _: exe)
+    monkeypatch.setattr("summon_adapters.opencode.subprocess.run", run)
+    adapter = get_adapter("opencode")
+    req = TurnRequest(prompt="test", cwd=".")
+    assert "--standalone" not in adapter.build_command(req).argv
+    assert "--standalone" in adapter.build_command(req).argv
+    assert calls == [[exe, "run", "--help"]] * 2
+
+
+PERMISSION_TIERS = [
+    ("read-only", "deny", "deny"),
+    ("write", "allow", "deny"),
+    ("full", "allow", "allow"),
+]
+
+
+@pytest.mark.parametrize(("tier", "bash", "webfetch"), PERMISSION_TIERS)
+def test_opencode_sends_permissions_to_standalone(
+    tier: str, bash: str, webfetch: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("summon_adapters.opencode._standalone", lambda _: True)
+    command = get_adapter("opencode").build_command(TurnRequest(prompt="test", cwd=".", permission=tier))
+    policy = json.loads(command.env["OPENCODE_CONFIG_CONTENT"])["permission"]
+    assert policy.get("bash", policy["*"]) == bash
+    assert policy.get("webfetch", policy["*"]) == webfetch
+    assert policy.get("read", policy["*"]) == "allow"
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or os.environ.get("SUMMON_LIVE_LINUX") != "1",
+    reason="requires SUMMON_LIVE_LINUX=1 on Linux",
+)
+@pytest.mark.parametrize(("tier", "bash", "webfetch"), PERMISSION_TIERS)
+def test_live_opencode_standalone_effective_permissions(
+    tier: str, bash: str, webfetch: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exe = shutil.which("opencode")
+    if exe is None:
+        pytest.skip("OpenCode binary is unavailable")
+    env = {
+        "PATH": os.defpath,
+        "HOME": str(tmp_path),
+        "XDG_CONFIG_HOME": str(tmp_path / "config"),
+        "XDG_DATA_HOME": str(tmp_path / "data"),
+        "XDG_STATE_HOME": str(tmp_path / "state"),
+        "XDG_CACHE_HOME": str(tmp_path / "cache"),
+        "OPENCODE_DISABLE_AUTOUPDATE": "1",
+    }
+    options = {"env": env, "cwd": tmp_path, "capture_output": True, "timeout": 10}
+    help_result = subprocess.run([exe, "run", "--help"], **options)
+    if help_result.returncode != 0 or b"--standalone" not in help_result.stdout + help_result.stderr:
+        pytest.skip("OpenCode standalone mode is unavailable")
+    monkeypatch.setattr("summon_adapters.opencode._standalone", lambda _: True)
+    command = get_adapter("opencode").build_command(
+        TurnRequest(prompt="test", cwd=str(tmp_path), permission=tier)
+    )
+    env.update({key: value for key, value in command.env.items() if value is not None})
+    result = subprocess.run([exe, "debug", "agents", "--standalone"], **options)
+    if result.returncode != 0:
+        pytest.fail("OpenCode could not read effective permissions")
+    try:
+        agents = json.loads(result.stdout)
+        rules = next(agent["permissions"] for agent in agents if agent["id"] == "build")
+    except (TypeError, ValueError, KeyError, StopIteration):
+        pytest.fail("OpenCode returned an unknown permissions format", pytrace=False)
+    for action, expected in (("shell", bash), ("webfetch", webfetch)):
+        effects = [
+            rule["effect"] for rule in rules
+            if rule["resource"] == "*" and rule["action"] in ("*", action)
+        ]
+        assert effects and effects[-1] == expected
 
 
 def test_kimi_uses_stdin_and_isolated_state() -> None:

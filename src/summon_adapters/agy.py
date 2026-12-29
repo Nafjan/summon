@@ -104,7 +104,14 @@ class AgyAdapter:
             return None
         if ev.get("event") == "step_update" and isinstance(ev.get("step_update"), dict):
             step = ev["step_update"]
-            return StreamEvent("text", session_id=step.get("conversation_id"), text=step.get("text_delta"))
+            sid = step.get("conversation_id")
+            state = str(step.get("state") or "").upper()
+            if str(step.get("step_type")).lower() == "tool" and state in ("ACTIVE", "DONE"):
+                return StreamEvent("tool_start" if state == "ACTIVE" else "tool_end",
+                                   session_id=sid, tool_name=str(step.get("tool_name") or "tool"))
+            return StreamEvent("text", session_id=sid, text=step.get("text_delta"))
+        if ev.get("event") == "init" and isinstance(ev.get("init"), dict):
+            ev = {**ev, **ev["init"]}
         nested = ev.get("event") == "result" and isinstance(ev.get("result"), dict)
         if nested:
             ev = {**ev, **ev["result"]}
@@ -140,13 +147,13 @@ class AgyAdapter:
                 error = event
             elif event.kind == "result":
                 result = event
-            elif event.kind in ("text", "init"):
+            elif event.kind in ("text", "init", "tool_start", "tool_end"):
                 result = None
         terminal = error or result
         text = (terminal.text or "") if terminal else ""
         kind = None
-        if exit_code or error or result is None:
-            low = f"{text}\n{stderr}".lower()
+        if exit_code or error or not text.strip():
+            low = f"{error.text if error else ''}\n{stderr}".lower()
             if any(k in low for k in ("login", "auth", "401")):
                 kind = "auth_expired"
             elif any(k in low for k in ("429", "quota")):
