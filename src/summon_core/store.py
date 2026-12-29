@@ -709,6 +709,12 @@ class Store:
 
     def increment_ruling_rev(self, task_id: int, ruling: str, *, sender: str = "operator") -> int:
         with self.tx() as conn:
+            mc = conn.execute(
+                "SELECT 1 FROM lease WHERE resource = ? AND (indeterminate = 1 OR expires > ?)",
+                (f"merge:{int(task_id)}", now_ms()),
+            ).fetchone()
+            if mc is not None:
+                raise RuntimeError(f"merge in progress for t-{int(task_id)}; retry ruling after merge finishes")
             row = conn.execute("SELECT ruling_rev FROM task WHERE id = ?", (int(task_id),)).fetchone()
             if not row:
                 raise KeyError(f"task {task_id} not found")

@@ -6,7 +6,7 @@ import json
 import os
 import shlex
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +30,7 @@ from summon_core.capacity import (
 from summon_core.gate import bisect_fault, merge_gate, run_check, why_claim
 from summon_core.lease import pick_next_queued, release_leases, wip_counts
 from summon_core.mail import cancel_message, list_unread, pull_unread, send_message
-from summon_core.proc import is_process_alive, process_birth_token
+from summon_core.proc import birth_token_pid, is_process_alive, kill_pid_tree, process_birth_token, stop_scope_unit
 from summon_core.runner import reconcile_running_attempts, run_attempt
 from summon_core.store import MAX_MESSAGE_CHARS, Store, now_ms
 from summon_core.worktree import (
@@ -153,7 +153,17 @@ def _set_state_if_not_cancelled(
         return new_state
 
 
+def _has_active_merge_claim(conn: Any, tid: int) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM lease WHERE resource = ? AND (indeterminate = 1 OR expires > ?)",
+        (f"merge:{int(tid)}", now_ms()),
+    ).fetchone() is not None
+
+
 def _cancel_task(store: Store, tid: int, reason: str = "cancelled by operator") -> dict[str, Any]:
+    with store.tx() as conn:
+        if _has_active_merge_claim(conn, tid):
+            raise RuntimeError(f"merge in progress for t-{tid}; cannot cancel mid-merge")
     att = store.query_one("SELECT id FROM attempt WHERE task = ? AND ended IS NULL ORDER BY id DESC LIMIT 1", (tid,))
     if att:
         store.set_attempt_after_stop(int(att["id"]), {"mode": "cancel", "reason": reason})
@@ -624,8 +634,11 @@ def execute_task(
 
 def _run_wave_parallel(state_root: Path, max_workers: int, *, full: bool = False) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
-    dispatched: set[int] = set()
     max_w = max(1, int(max_workers))
+    inflight: dict[Any, int] = {}
+    skip_ids: set[int] = set()
+    queued_retries: dict[int, int] = {}
+    max_dispatches = max(1000, max_w * 64)
 
     def _worker(tid: int) -> dict[str, Any]:
         with open_store(state_root) as wst:
@@ -633,23 +646,32 @@ def _run_wave_parallel(state_root: Path, max_workers: int, *, full: bool = False
 
     with open_store(state_root) as main_st, ThreadPoolExecutor(max_workers=max_w) as pool:
         idx = 0
-        while idx < max_w * 4:
-            batch: list[dict[str, Any]] = []
-            for _ in range(max_w):
-                queue = [q for q in pick_next_queued(main_st, dispatch_index=idx) if int(q["id"]) not in dispatched]
+        while True:
+            while len(inflight) < max_w and idx < max_dispatches:
+                busy_ids = set(inflight.values())
+                queue = [
+                    q for q in pick_next_queued(main_st, dispatch_index=idx)
+                    if int(q["id"]) not in busy_ids and int(q["id"]) not in skip_ids
+                ]
                 if not queue:
                     break
-                item = queue[0]
-                dispatched.add(int(item["id"]))
-                batch.append(item)
+                tid = int(queue[0]["id"])
+                inflight[pool.submit(_worker, tid)] = tid
                 idx += 1
-            if not batch:
+            if not inflight:
                 break
-            futs = [pool.submit(_worker, int(item["id"])) for item in batch]
-            for fut in as_completed(futs):
-                results.append(fut.result())
-            if all(r["state"] in ("queued", "held") for r in results[-len(batch):]):
-                break
+            done_futs, _ = wait(inflight.keys(), return_when=FIRST_COMPLETED)
+            for fut in done_futs:
+                tid = inflight.pop(fut)
+                res = fut.result()
+                results.append(res)
+                if res["state"] == "held":
+                    skip_ids.add(tid)
+                elif res["state"] == "queued":
+                    queued_retries[tid] = queued_retries.get(tid, 0) + 1
+                    skip_ids.add(tid)
+                else:
+                    skip_ids = {t for t in skip_ids if queued_retries.get(t, 99) >= 2}
     return results
 
 
@@ -885,6 +907,9 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                     return compact("task", ok=False, task=tid, state="running", summary=f"refused: t-{tid} is running")
                 if trow["state"] == "unknown" and bool((trow["spec"] or {}).get("side_effects")):
                     return compact("task", ok=False, task=tid, state="unknown", summary=f"refused: t-{tid} has indeterminate side effects (reconcile first)")
+                with store.tx() as conn:
+                    if _has_active_merge_claim(conn, tid):
+                        return compact("task", ok=False, task=tid, summary=f"refused: merge in progress for t-{tid}")
                 store.set_task_state(tid, "queued", reason="requeued by operator")
                 return compact("task", ok=True, task=tid, state="queued", summary=f"requeued t-{tid}")
             if action == "reconcile":
@@ -894,13 +919,49 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                     return compact("task", ok=False, task=tid, summary=f"task {tid} not found")
                 if trow["state"] != "unknown":
                     return compact("task", ok=False, task=tid, state=trow["state"], summary=f"t-{tid} is {trow['state']}, not unknown")
+                att = store.query_one(
+                    "SELECT id, pid, birth, supervisor, scope_unit, launch_state, ended FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1",
+                    (tid,),
+                )
+                if att:
+                    spid = birth_token_pid(att["supervisor"])
+                    if spid and is_process_alive(spid, att["supervisor"]):
+                        return compact("task", ok=False, task=tid, state="unknown", summary=f"refused: supervisor for t-{tid} is still alive")
+                    if att["pid"] and is_process_alive(att["pid"], att["birth"]):
+                        kill_pid_tree(att["pid"], att["birth"], scope_unit=att["scope_unit"])
+                        if is_process_alive(att["pid"], att["birth"]):
+                            return compact("task", ok=False, task=tid, state="unknown", summary=f"refused: child process for t-{tid} is still alive")
+                    if att["scope_unit"]:
+                        stop_scope_unit(att["scope_unit"])
+                new_st = "queued" if args.get("requeue") else "held"
                 with store.tx() as conn:
+                    tr_cur = conn.execute("SELECT state FROM task WHERE id = ?", (tid,)).fetchone()
+                    if not tr_cur or tr_cur["state"] != "unknown":
+                        return compact("task", ok=False, task=tid, state=str(tr_cur["state"]) if tr_cur else None,
+                                       summary=f"t-{tid} is no longer unknown")
+                    if att and (att["ended"] is None or att["launch_state"] == "spawning"):
+                        conn.execute(
+                            "UPDATE attempt SET ended = COALESCE(ended, ?), "
+                            "launch_state = CASE WHEN launch_state = 'spawning' THEN 'aborted' ELSE launch_state END "
+                            "WHERE id = ?",
+                            (now_ms(), int(att["id"])),
+                        )
                     conn.execute(
                         "DELETE FROM lease WHERE holder IN (SELECT id FROM attempt WHERE task = ?)", (tid,)
                     )
-                    store.append_event("task.reconciled", {"requeue": bool(args.get("requeue"))}, task_id=tid, conn=conn)
-                new_st = "queued" if args.get("requeue") else "held"
-                store.set_task_state(tid, new_st, reason="reconciled by operator")
+                    conn.execute("UPDATE task SET state = ?, reason = 'reconciled by operator' WHERE id = ?", (new_st, tid))
+                    store.append_event(
+                        "task.reconciled",
+                        {
+                            "requeue": bool(args.get("requeue")),
+                            "attempt_id": int(att["id"]) if att else None,
+                            "launch_state": att["launch_state"] if att else None,
+                            "birth": att["birth"] if att else None,
+                            "scope_unit": att["scope_unit"] if att else None,
+                        },
+                        task_id=tid, conn=conn,
+                    )
+                    store.append_event("task.state", {"state": new_st, "reason": "reconciled by operator"}, task_id=tid, conn=conn)
                 return compact("task", ok=True, task=tid, state=new_st, summary=f"reconciled t-{tid} -> {new_st}")
             if action == "ack":
                 tid = int(args["title"])
@@ -999,7 +1060,10 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                 return compact("task", ok=True, task=tid, state=cur_st, summary=f"stopped t-{tid} -> {cur_st} (dirty={d_files})", extra={"dirty_files": d_files})
             if action == "cancel":
                 tid = int(args["title"])
-                info = _cancel_task(store, tid, str(args.get("reason") or "cancelled by operator"))
+                try:
+                    info = _cancel_task(store, tid, str(args.get("reason") or "cancelled by operator"))
+                except RuntimeError as exc:
+                    return compact("task", ok=False, task=tid, summary=str(exc))
                 return compact("task", ok=True, task=tid, state="cancelled",
                                summary=f"cancelled t-{tid} (mail={info['cancelled_mail']}, blocked={len(info['blocked_dependents'])})", extra=info)
             if action == "assign":
@@ -1013,6 +1077,8 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                         return compact("task", ok=False, task=tid, summary=f"task {tid} not found")
                     if tr["state"] == "running":
                         return compact("task", ok=False, task=tid, state="running", summary=f"refused: t-{tid} is running (stop it before reassign)")
+                    if _has_active_merge_claim(conn, tid):
+                        return compact("task", ok=False, task=tid, summary=f"refused: merge in progress for t-{tid}")
                     spec = json.loads(tr["spec_json"]) if tr["spec_json"] else {}
                     if ("cli" in updates and updates["cli"] != spec.get("cli")) or ("account" in updates and updates["account"] != spec.get("account")):
                         spec.pop("resume", None)
@@ -1033,6 +1099,8 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                         if tr:
                             if tr["state"] == "running":
                                 return compact("task", ok=False, task=tid, state="running", summary=f"refused: t-{tid} is running (use task stop {tid})")
+                            if _has_active_merge_claim(conn, tid):
+                                return compact("task", ok=False, task=tid, summary=f"refused: merge in progress for t-{tid}")
                             conn.execute("UPDATE task SET state = 'held', reason = ? WHERE id = ?", (f"MANUAL_REQUIRED: {reason}", tid))
                             store.append_event("task.state", {"state": "held", "reason": f"MANUAL_REQUIRED: {reason}"}, task_id=tid, conn=conn)
                             return compact("task", ok=True, task=tid, state="held", summary=f"held task t-{tid}: {reason}")
@@ -1057,10 +1125,13 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                 body = str(args.get("prompt") or args.get("body") or args.get("reason") or "").strip()
                 if not body:
                     return compact("task", ok=False, task=tid, summary="reply text required")
-                rev = store.increment_ruling_rev(tid, body)
-                if args.get("cancel"):
-                    info = _cancel_task(store, tid, f"ruling#{rev}: cancelled")
-                    return compact("task", ok=True, task=tid, state="cancelled", summary=f"reply ruling#{rev} cancelled t-{tid}", extra={**info, "ruling_rev": rev})
+                try:
+                    rev = store.increment_ruling_rev(tid, body)
+                    if args.get("cancel"):
+                        info = _cancel_task(store, tid, f"ruling#{rev}: cancelled")
+                        return compact("task", ok=True, task=tid, state="cancelled", summary=f"reply ruling#{rev} cancelled t-{tid}", extra={**info, "ruling_rev": rev})
+                except RuntimeError as exc:
+                    return compact("task", ok=False, task=tid, summary=str(exc))
                 send_message(store, "operator", tid, body[:MAX_MESSAGE_CHARS])
                 if args.get("approve_once"):
                     with store.tx() as conn:

@@ -691,7 +691,7 @@ def test_batch_ab_after_stop_resume_home_kill_birth_and_paid_consent(tmp_path: P
         st.set_task_state(t_rec, "running")
         acquire_lease(st, "worktree:demo", aid_r)
         monkeypatch.setattr("summon_core.runner.is_process_alive", lambda pid, birth=None: pid == 4242)
-        monkeypatch.setattr("summon_core.runner.kill_pid_tree", lambda pid, birth=None: False)
+        monkeypatch.setattr("summon_core.runner.kill_pid_tree", lambda pid, birth=None, **kw: False)
         assert t_rec in reconcile_running_attempts(st)
         lrow = st.query_one("SELECT indeterminate FROM lease WHERE holder = ?", (aid_r,))
         assert lrow is not None and int(lrow["indeterminate"]) == 1
@@ -969,9 +969,9 @@ def test_r5_closure_last_seven_astra_items(tmp_path: Path, monkeypatch: pytest.M
     # (#6) On Windows (_NT), verify_descendants_dead fails closed (False) & failed taskkill returns False even if leader dies
     import types
     from summon_core.lease import reconcile_expired_leases
-    monkeypatch.setattr(proc_mod, "_NT", True)
-    assert verify_descendants_dead(4242, "win:4242:1") is False
     with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(proc_mod, "_NT", True)
+        assert verify_descendants_dead(4242, "win:4242:1") is False
         calls = {"n": 0}
         def _alive_then_dead(pid, birth=None):
             calls["n"] += 1

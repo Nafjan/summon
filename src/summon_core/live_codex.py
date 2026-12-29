@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import hashlib
 import json
 import os
@@ -11,13 +12,79 @@ import time
 from pathlib import Path
 from typing import Any
 
-from summon_adapters.base import TurnCommand, TurnRequest, canonical_vendor, truncate_summary
+from summon_adapters.base import QuotaWindow, TurnCommand, TurnRequest, canonical_vendor, truncate_summary
 from summon_core.lease import acquire_lease
 from summon_core.liveness import LivenessTracker
 from summon_core.proc import close_job, spawn_contained, stop_tree
 from summon_core.store import Store, now_ms
 
 _OK_TERMINAL = frozenset({"completed", "succeeded", "success"})
+MAX_RETAINED_BYTES = 16 * 1024 * 1024
+MAX_STDERR_LINES = 200
+
+
+def _to_reset_ms(raw: Any) -> int | None:
+    if isinstance(raw, (int, float)):
+        return int(raw * 1000) if raw < 1e12 else int(raw)
+    return None
+
+
+def _parse_codex_window(kind_hint: str, obj: dict[str, Any]) -> QuotaWindow | None:
+    rem: float | None = None
+    if isinstance(obj.get("remaining_pct"), (int, float)):
+        rem = float(obj["remaining_pct"])
+    elif isinstance(obj.get("remainingPercent"), (int, float)):
+        rem = float(obj["remainingPercent"])
+    elif isinstance(obj.get("usedPercent"), (int, float)):
+        rem = 100.0 - float(obj["usedPercent"])
+    elif isinstance(obj.get("used_percent"), (int, float)):
+        rem = 100.0 - float(obj["used_percent"])
+    elif isinstance(obj.get("utilization"), (int, float)):
+        u = float(obj["utilization"])
+        rem = (1.0 - u) * 100.0 if u <= 1.0 else (100.0 - u)
+    if rem is None:
+        return None
+    kind = str(obj.get("kind") or obj.get("name") or "")
+    mins = obj.get("windowDurationMins") if obj.get("windowDurationMins") is not None else obj.get("window_minutes")
+    if not kind:
+        if isinstance(mins, (int, float)):
+            kind = "5h" if mins <= 360 else "weekly"
+        else:
+            kind = kind_hint
+    reset_ms = _to_reset_ms(obj.get("reset_at_ms") or obj.get("resetsAt") or obj.get("resetAt"))
+    return QuotaWindow(
+        kind=kind or "window",
+        remaining_pct=round(max(0.0, min(100.0, rem)), 2),
+        reset_at_ms=reset_ms,
+        source="codex_app_server",
+        observed_at_ms=now_ms(),
+    )
+
+
+def _extract_codex_rate_limits(params: dict[str, Any]) -> list[QuotaWindow]:
+    if not isinstance(params, dict):
+        return []
+    raw = params.get("rateLimits") if "rateLimits" in params else (
+        params.get("rate_limits") if "rate_limits" in params else params
+    )
+    out: list[RateLimitWindow] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                w = _parse_codex_window("window", item)
+                if w is not None:
+                    out.append(w)
+    elif isinstance(raw, dict):
+        direct = _parse_codex_window(str(raw.get("kind") or "window"), raw)
+        if direct is not None:
+            out.append(direct)
+        else:
+            for k, v in raw.items():
+                if isinstance(v, dict):
+                    w = _parse_codex_window(str(k), v)
+                    if w is not None:
+                        out.append(w)
+    return out
 
 
 def run_codex_app_server_turn(
@@ -49,7 +116,8 @@ def run_codex_app_server_turn(
         wall_timeout_s=wall_timeout_s,
     )
     log_fh = log_path.open("wb")
-    stderr_buf: list[str] = []
+    stderr_buf: deque[str] = deque(maxlen=MAX_STDERR_LINES)
+    observed_rates: list[QuotaWindow] = []
 
     def _log(tag: str, text: str) -> None:
         with log_lock:
@@ -143,12 +211,14 @@ def run_codex_app_server_turn(
     thread_id: str | None = None
     active_turn_id: str | None = None
     turn_started_ack = False
-    served_model: str | None = None
+    thread_default_model: str | None = None
+    turn_served_model: str | None = None
     effort_served: str | None = None
     # Per-item message accumulation (fixes multi/mixed delta+completed drops)
     item_order: list[str] = []
     item_deltas: dict[str, list[str]] = {}
     item_completed: dict[str, str] = {}
+    retained_bytes = 0
     anon_seq = 0
     usage: dict[str, Any] = {}
     error_kind: str | None = None
@@ -172,7 +242,12 @@ def run_codex_app_server_turn(
                 msg = json.loads(ln)
             except ValueError:
                 continue
-            if isinstance(msg, dict) and msg.get("id") == target_id:
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("method") == "account/rateLimits/updated":
+                observed_rates.extend(_extract_codex_rate_limits(msg.get("params") or {}))
+                continue
+            if msg.get("id") == target_id:
                 return msg
         return None
 
@@ -183,8 +258,16 @@ def run_codex_app_server_turn(
             conn.execute("UPDATE attempt SET launch_state = 'spawning', scope_unit = ? WHERE id = ?", (unit_hint, attempt_id))
         cp = spawn_contained(cmd.argv, cwd=str(cwd), env=env, stdin_pipe=True, memory_limit_mb=memory_limit_mb, unit_hint=unit_hint)
         with store.tx() as conn:
-            conn.execute("UPDATE attempt SET pid = ?, birth = ?, scope_unit = ?, launch_state = 'running' WHERE id = ?",
-                         (cp.pid, cp.birth, cp.scope_unit, attempt_id))
+            cur = conn.execute(
+                "UPDATE attempt SET pid = ?, birth = ?, scope_unit = ?, launch_state = 'running' "
+                "WHERE id = ? AND ended IS NULL AND launch_state = 'spawning'",
+                (cp.pid, cp.birth, cp.scope_unit, attempt_id),
+            )
+            claimed = cur.rowcount == 1
+        if not claimed:
+            return {"ok": False, "attempt_id": attempt_id, "error_kind": "launch_aborted_by_reconcile",
+                    "summary": "attempt reconciled before spawn registration completed", "log_path": str(log_path),
+                    "served_model": None, "served_vendor": None, "proof": "absent", "rate_limits": observed_rates}
 
         threading.Thread(target=_read_stdout, daemon=True).start()
         threading.Thread(target=_read_stderr, daemon=True).start()
@@ -225,20 +308,26 @@ def run_codex_app_server_turn(
                     "summary": f"resume mismatch: asked={req.resume_ref!r} got={thread_id!r}",
                     "log_path": str(log_path), "served_model": None, "served_vendor": None, "proof": "absent"}
         if isinstance(res_obj.get("model"), str):
-            served_model = res_obj["model"]
-        if exact_model and req.model and served_model and served_model != req.model:
+            thread_default_model = res_obj["model"]
+        if exact_model and req.model and thread_default_model and thread_default_model != req.model:
             return {"ok": False, "attempt_id": attempt_id, "error_kind": "first_event_model_mismatch",
-                    "summary": f"first-event model mismatch: asked={req.model!r} got={served_model!r}",
-                    "log_path": str(log_path), "served_model": served_model,
-                    "served_vendor": canonical_vendor(served_model), "proof": "reported", "session_id": thread_id}
+                    "summary": f"first-event model mismatch: asked={req.model!r} got={thread_default_model!r}",
+                    "log_path": str(log_path), "served_model": thread_default_model,
+                    "served_vendor": canonical_vendor(thread_default_model), "proof": "inferred",
+                    "session_id": thread_id, "rate_limits": observed_rates}
 
         if thread_id and not req.resume_ref:
             if acquire_lease(store, f"session:codex:{thread_id}", attempt_id) is None:
                 return {"ok": False, "attempt_id": attempt_id, "error_kind": "session_busy",
                         "summary": f"session codex:{thread_id} locked by another attempt",
-                        "log_path": str(log_path), "served_model": served_model,
-                        "served_vendor": canonical_vendor(served_model), "proof": "reported" if served_model else "absent"}
-        store.update_attempt_live(attempt_id, phase="thinking", last_event_at=now_ms(), resume_ref=thread_id, served=served_model)
+                        "log_path": str(log_path), "served_model": thread_default_model,
+                        "served_vendor": canonical_vendor(thread_default_model),
+                        "proof": "inferred" if thread_default_model else "absent",
+                        "rate_limits": observed_rates}
+        store.update_attempt_live(
+            attempt_id, phase="thinking", last_event_at=now_ms(), resume_ref=thread_id,
+            served=thread_default_model, proof="inferred" if thread_default_model else None,
+        )
 
         turn_params: dict[str, Any] = {"threadId": thread_id, "input": [{"type": "text", "text": req.prompt}]}
         if req.model:
@@ -253,7 +342,7 @@ def run_codex_app_server_turn(
         early_notifs: list[tuple[str, dict[str, Any]]] = []
 
         def _handle_notif(method: str, params: dict[str, Any]) -> None:
-            nonlocal turn_done, ok, error_kind, err_msg, served_model, effort_served, usage, anon_seq, last_db_ts
+            nonlocal turn_done, ok, error_kind, err_msg, turn_served_model, effort_served, usage, anon_seq, last_db_ts, retained_bytes
             if not active_turn_id:
                 return
             if method == "turn/started":
@@ -283,7 +372,11 @@ def run_codex_app_server_turn(
                         iid = f"_anon_{anon_seq}"
                     if iid not in item_order:
                         item_order.append(iid)
-                    item_completed[iid] = it["text"]
+                    txt_val = it["text"]
+                    if retained_bytes < MAX_RETAINED_BYTES:
+                        keep = txt_val[: MAX_RETAINED_BYTES - retained_bytes]
+                        retained_bytes += len(keep.encode("utf-8", errors="replace"))
+                        item_completed[iid] = keep
                 elif itype != "reasoning":
                     tracker.mark_tool_end(tool_id=iid or None, name=itype or None)
                     store.update_attempt_live(attempt_id, phase="tool" if tracker.open_tools else "thinking",
@@ -292,14 +385,18 @@ def run_codex_app_server_turn(
                 iid = str(params.get("itemId") or params.get("item_id") or "_delta_default")
                 if iid not in item_order:
                     item_order.append(iid)
-                item_deltas.setdefault(iid, []).append(params["delta"])
+                if retained_bytes < MAX_RETAINED_BYTES:
+                    d_txt = params["delta"]
+                    keep = d_txt[: MAX_RETAINED_BYTES - retained_bytes]
+                    retained_bytes += len(keep.encode("utf-8", errors="replace"))
+                    item_deltas.setdefault(iid, []).append(keep)
             elif method == "thread/tokenUsage/updated" and isinstance(params.get("tokenUsage"), dict):
                 usage = params["tokenUsage"]
             elif method == "turn/completed":
                 t_obj = params.get("turn") if isinstance(params.get("turn"), dict) else params
                 status = str(t_obj.get("status") or "").strip().lower()
                 if isinstance(t_obj.get("model"), str):
-                    served_model = t_obj["model"]
+                    turn_served_model = t_obj["model"]
                 if isinstance(t_obj.get("effort"), str):
                     effort_served = t_obj["effort"]
                 if isinstance(t_obj.get("usage"), dict):
@@ -393,10 +490,11 @@ def run_codex_app_server_turn(
                         error_kind = "provider_error"
                         break
                     turn_started_ack = True
-                    if exact_model and req.model and isinstance(t_obj.get("model"), str) and t_obj["model"] != req.model:
-                        error_kind = "first_event_model_mismatch"
-                        served_model = t_obj["model"]
-                        break
+                    if isinstance(t_obj.get("model"), str):
+                        turn_served_model = t_obj["model"]
+                        if exact_model and req.model and turn_served_model != req.model:
+                            error_kind = "first_event_model_mismatch"
+                            break
                     for m0, p0 in early_notifs:
                         _handle_notif(m0, p0)
                         if turn_done:
@@ -418,6 +516,10 @@ def run_codex_app_server_turn(
 
             method = str(msg.get("method") or "")
             params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+            # Account-level telemetry arrives without a turn ID; capture before thread/turn filters.
+            if method == "account/rateLimits/updated":
+                observed_rates.extend(_extract_codex_rate_limits(params))
+                continue
             # Strict thread/turn correlation (Seat 2 High #12)
             ev_tid = params.get("threadId")
             if ev_tid is not None and thread_id and str(ev_tid) != thread_id:
@@ -456,12 +558,15 @@ def run_codex_app_server_turn(
         store.expire_attempt_controls(attempt_id, forward_steers_to_mail=True)
 
     joined = [item_completed[i] if i in item_completed else "".join(item_deltas.get(i, [])) for i in item_order]
-    full_text = "\n".join(s for s in joined if s).strip() or err_msg or "\n".join(stderr_buf[-5:])
+    full_text = "\n".join(s for s in joined if s).strip() or err_msg or "\n".join(list(stderr_buf)[-5:])
     exit_code = 0 if ok else 1
+    final_model = turn_served_model or thread_default_model
+    final_proof = "reported" if turn_served_model else ("inferred" if thread_default_model else "absent")
     return {
         "ok": ok, "attempt_id": attempt_id, "exit_code": exit_code,
         "error_kind": error_kind, "summary": truncate_summary(full_text or (error_kind or "stopped")),
-        "full_text": full_text, "served_model": served_model,
-        "served_vendor": canonical_vendor(served_model), "proof": "reported" if served_model else "absent",
+        "full_text": full_text, "served_model": final_model,
+        "served_vendor": canonical_vendor(final_model), "proof": final_proof,
         "usage": usage, "log_path": str(log_path), "session_id": thread_id, "effort_served": effort_served,
+        "rate_limits": observed_rates,
     }

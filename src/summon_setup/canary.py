@@ -137,20 +137,20 @@ def run_cli_canary(
                 prompt="Which number did I ask you to remember? Reply only the digits.",
                 cwd=td, permission=perm, model=model or r1.served_model, effort=effort,
                 account_home=account_home, resume_ref=sid, resumable=True,
-            )) if sid else None
+            )) if (r1.ok and sid) else None
     except Exception as exc:
         return {"ok": False, "dry_run": False, "error": str(exc)[:180],
                 "summary": f"canary {adapter.name}@{version} failed: {str(exc)[:120]}"}
 
     same_id = (r2.session_id == sid) if (r2 and sid and r2.session_id) else False
     expected_model = model or r1.served_model
-    if expected_model and (r1.served_model or (r2 and r2.served_model)):
-        keeps_model = bool(r1.served_model == expected_model and r2 and r2.served_model == expected_model)
+    if r1.ok and r2 and r2.ok and expected_model and (r1.served_model or r2.served_model):
+        keeps_model = bool(r1.served_model == expected_model and r2.served_model == expected_model)
     else:
         keeps_model = None
     keeps_effort = (
-        bool((r1.effort_served in (None, effort)) and r2 and r2.effort_served == effort)
-        if (effort and (r1.effort_served or (r2 and r2.effort_served)))
+        bool((r1.effort_served in (None, effort)) and r2.effort_served == effort)
+        if (effort and r1.ok and r2 and r2.ok and (r1.effort_served or r2.effort_served))
         else None
     )
     entry = {
@@ -158,12 +158,27 @@ def run_cli_canary(
         "version": version,
         "tested_at_ms": now_ms(),
         "steer_mode": adapter_steer_mode(adapter),
+        "steer_mode_source": "adapter_metadata",
+        "live_steer_tested": False,
         "turn1_ok": bool(r1.ok),
         "id_captured": bool(sid),
         "resume_same_id": same_id,
         "resume_keeps_memory": bool(r2 and r2.ok and "7731" in (r2.text or "")),
         "keeps_model": keeps_model,
         "keeps_effort": keeps_effort,
+        "turn1_model": r1.served_model,
+        "turn1_model_proof": r1.proof,
+        "turn2_model": r2.served_model if r2 else None,
+        "turn2_model_proof": r2.proof if r2 else "untested",
+        "model_proven": bool(r1.ok and r1.proof == "reported" and r2 and r2.ok and r2.proof == "reported"),
+        "effort_proven": (
+            bool(r1.ok and r2 and r2.ok and r1.effort_served == effort and r2.effort_served == effort)
+            if effort else None
+        ),
+        "quota_observed": bool(r1.rate_limits or (r2 and r2.rate_limits)),
+        "auth_expiry_observed": bool(
+            r1.credential_expires_at_ms is not None or (r2 and r2.credential_expires_at_ms is not None)
+        ),
         "child_dies_on_stop": child_dies,
     }
     passed = bool(

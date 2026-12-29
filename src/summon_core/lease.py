@@ -7,7 +7,7 @@ import os
 import sqlite3
 from typing import Any
 
-from summon_core.proc import is_process_alive, verify_descendants_dead
+from summon_core.proc import birth_token_pid, is_process_alive, verify_descendants_dead
 from summon_core.store import Store, now_ms
 
 DEFAULT_MAX_UNREAD = 10
@@ -24,13 +24,8 @@ FAR_FUTURE_MS = 4102444800_000  # 2100-01-01 UTC (indeterminate side-effect lock
 
 
 def _supervisor_alive(supervisor: str | None) -> bool:
-    if not supervisor:
-        return False
-    try:
-        spid = int(str(supervisor).split(":")[1])
-        return is_process_alive(spid, supervisor)
-    except Exception:
-        return False
+    spid = birth_token_pid(supervisor)
+    return bool(spid and is_process_alive(spid, supervisor))
 
 
 def acquire_lease(

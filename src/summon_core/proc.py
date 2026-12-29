@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Mapping
 
 _NT = os.name == "nt"
+_BOOT_ID_CACHE: str | None = None
 _JOB_AVAILABLE = False
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200
@@ -374,6 +375,55 @@ def close_job(cp: ContainedProcess) -> None:
             pass
 
 
+def _linux_boot_id() -> str | None:
+    global _BOOT_ID_CACHE
+    if sys.platform != "linux":
+        return None
+    if _BOOT_ID_CACHE is not None:
+        return _BOOT_ID_CACHE
+    try:
+        with open("/proc/sys/kernel/random/boot_id", "r", encoding="utf-8") as fh:
+            val = fh.read().strip()
+        if val:
+            _BOOT_ID_CACHE = val
+            return val
+    except OSError:
+        return None
+    return None
+
+
+def birth_token_pid(token: str | None) -> int | None:
+    """Parse PID from an OS birth token (format: <os>:<pid>:...)."""
+    if not token:
+        return None
+    parts = str(token).split(":")
+    if len(parts) >= 2 and parts[1].isdigit():
+        return int(parts[1])
+    return None
+
+
+def _birth_matches_os(birth: str | None) -> bool:
+    if not birth:
+        return False
+    prefix = str(birth).split(":", 1)[0]
+    if _NT:
+        return prefix == "win"
+    if sys.platform == "darwin":
+        return prefix in ("darwin", "darwin-ps", "posix")
+    if sys.platform == "linux":
+        return prefix == "linux"
+    return prefix == "posix"
+
+
+def stop_scope_unit(scope_unit: str | None, *, grace_s: float = 2.0) -> bool:
+    """Stop a Linux systemd user scope unit if applicable; fail closed otherwise."""
+    if sys.platform == "linux" and scope_unit:
+        from summon_core import proc_linux
+
+        return bool(proc_linux.stop_scope(scope_unit, grace_s))
+    return False
+
+
 def process_birth_token(pid: int) -> str | None:
     """Return OS birth identity for a LIVING process, or None if exited/absent."""
     if pid <= 0:
@@ -405,7 +455,8 @@ def process_birth_token(pid: int) -> str | None:
             tail = txt.rsplit(")", 1)[1].split()
             if tail[0] == "Z":  # zombie
                 return None
-            return f"linux:{pid}:{tail[19]}"
+            boot = _linux_boot_id()
+            return f"linux:{pid}:{tail[19]}:{boot}" if boot else f"linux:{pid}:{tail[19]}"
         except Exception:
             return None
     try:
@@ -418,6 +469,8 @@ def process_birth_token(pid: int) -> str | None:
 def is_process_alive(pid: int | None, birth: str | None) -> bool:
     if not pid or pid <= 0:
         return False
+    if birth is not None and not _birth_matches_os(birth):
+        return False
     current = process_birth_token(int(pid))
     if current is None:
         return False
@@ -426,9 +479,19 @@ def is_process_alive(pid: int | None, birth: str | None) -> bool:
     return current == birth
 
 
-def kill_pid_tree(pid: int | None, birth: str | None, *, grace_s: float = 1.5) -> bool:
+def kill_pid_tree(
+    pid: int | None, birth: str | None, *, scope_unit: str | None = None, grace_s: float = 1.5,
+) -> bool:
     """Terminate an orphaned process tree ONLY after verifying its OS birth token."""
-    if not pid or pid <= 0 or not birth or not is_process_alive(pid, birth):
+    if not pid or pid <= 0 or not birth or not _birth_matches_os(birth):
+        return False
+    if sys.platform == "linux" and scope_unit:
+        from summon_core import proc_linux
+
+        if is_process_alive(pid, birth):
+            proc_linux.stop_scope(scope_unit, grace_s)
+        return bool(proc_linux.unit_dead(scope_unit))
+    if not is_process_alive(pid, birth):
         return False
     if _NT:
         try:
@@ -445,7 +508,7 @@ def kill_pid_tree(pid: int | None, birth: str | None, *, grace_s: float = 1.5) -
         pgid = os.getpgid(int(pid))
         os.killpg(pgid, signal.SIGTERM)
     except OSError:
-        return not is_process_alive(pid, birth)
+        return False if sys.platform == "linux" else (not is_process_alive(pid, birth))
     deadline = time.monotonic() + max(0.3, grace_s)
     while time.monotonic() < deadline and is_process_alive(pid, birth):
         time.sleep(0.05)
@@ -467,8 +530,11 @@ def kill_pid_tree(pid: int | None, birth: str | None, *, grace_s: float = 1.5) -
             except OSError:
                 pg_alive = True
         if not alive and not pg_alive:
-            return True
+            return False if sys.platform == "linux" else True
         time.sleep(0.05)
+    if sys.platform == "linux":
+        # Without a cgroup scope_unit, escaped setsid grandchildren cannot be proven dead.
+        return False
     if is_process_alive(pid, birth):
         return False
     if pgid == int(pid):
@@ -486,6 +552,8 @@ def verify_descendants_dead(
     pid: int | None, birth: str | None, *, scope_unit: str | None = None, grace_s: float = 1.0,
 ) -> bool:
     """Confirm no descendants survive after a leader process has already exited."""
+    if birth and not _birth_matches_os(birth):
+        return False
     if sys.platform == "linux" and scope_unit:
         from summon_core import proc_linux
 
@@ -495,6 +563,15 @@ def verify_descendants_dead(
     if not birth:
         return False
     if _NT:
+        return False
+    if sys.platform == "linux":
+        # Best-effort pgid cleanup, then fail closed: uncontained setsid children may survive.
+        if process_birth_token(int(pid)) is None and hasattr(os, "killpg"):
+            for sig in (signal.SIGTERM, getattr(signal, "SIGKILL", signal.SIGTERM)):
+                try:
+                    os.killpg(int(pid), sig)
+                except OSError:
+                    pass
         return False
     if process_birth_token(int(pid)) is not None:
         return False

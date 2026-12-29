@@ -38,6 +38,64 @@ _DEFAULT_CLI_VENDORS = {
 }
 
 
+def _probe_linux_cgroup_limits(
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
+    proc_cgroup: Path = Path("/proc/self/cgroup"),
+) -> dict[str, int | None]:
+    """Read tightest ancestor cgroup v2 memory and PID headroom."""
+    rel = ""
+    if proc_cgroup.is_file():
+        try:
+            for ln in proc_cgroup.read_text(encoding="utf-8", errors="replace").splitlines():
+                if ln.startswith("0::"):
+                    rel = ln[3:].strip()
+                    break
+        except OSError:
+            pass
+    root_res = cgroup_root.resolve()
+    cur = (root_res / rel.lstrip("/")).resolve() if rel else root_res
+    try:
+        cur.relative_to(root_res)
+    except ValueError:
+        cur = root_res
+    dirs: list[Path] = []
+    node = cur
+    while True:
+        dirs.append(node)
+        if node == root_res or node.parent == node:
+            break
+        node = node.parent
+
+    total_mb: int | None = None
+    free_mb: int | None = None
+    pids_headroom: int | None = None
+    for d in dirs:
+        try:
+            mm_p, mc_p = d / "memory.max", d / "memory.current"
+            if mm_p.is_file() and mc_p.is_file():
+                mm_s = mm_p.read_text(encoding="utf-8").strip()
+                mc_s = mc_p.read_text(encoding="utf-8").strip()
+                if mm_s.isdigit() and mc_s.isdigit():
+                    mm, mc = int(mm_s), int(mc_s)
+                    t_mb = mm // 1048576
+                    f_mb = max(0, (mm - mc) // 1048576)
+                    total_mb = t_mb if total_mb is None else min(total_mb, t_mb)
+                    free_mb = f_mb if free_mb is None else min(free_mb, f_mb)
+        except OSError:
+            pass
+        try:
+            pm_p, pc_p = d / "pids.max", d / "pids.current"
+            if pm_p.is_file() and pc_p.is_file():
+                pm_s = pm_p.read_text(encoding="utf-8").strip()
+                pc_s = pc_p.read_text(encoding="utf-8").strip()
+                if pm_s.isdigit() and pc_s.isdigit():
+                    head = max(0, int(pm_s) - int(pc_s))
+                    pids_headroom = head if pids_headroom is None else min(pids_headroom, head)
+        except OSError:
+            pass
+    return {"total_mb": total_mb, "free_mb": free_mb, "pids_headroom": pids_headroom}
+
+
 def probe_memory_mb() -> dict[str, Any]:
     if os.name == "nt":
         try:
@@ -71,8 +129,19 @@ def probe_memory_mb() -> dict[str, Any]:
                 if tok and tok[0].isdigit():
                     vals[k] = int(tok[0]) // 1024
             if "MemTotal" in vals:
-                return {"total_mb": vals["MemTotal"], "free_mb": vals.get("MemAvailable", vals.get("MemFree", 0)),
-                        "source": "/proc/meminfo"}
+                host_total = vals["MemTotal"]
+                host_free = vals.get("MemAvailable", vals.get("MemFree", 0))
+                cg = _probe_linux_cgroup_limits()
+                if cg["free_mb"] is not None:
+                    eff_free = min(host_free, cg["free_mb"])
+                    eff_total = min(host_total, cg["total_mb"]) if cg["total_mb"] is not None else host_total
+                    return {
+                        "total_mb": eff_total, "free_mb": eff_free,
+                        "host_free_mb": host_free, "cgroup_free_mb": cg["free_mb"],
+                        "pids_headroom": cg["pids_headroom"], "source": "/proc/meminfo+cgroupv2",
+                    }
+                return {"total_mb": host_total, "free_mb": host_free,
+                        "pids_headroom": cg["pids_headroom"], "source": "/proc/meminfo"}
         except Exception:
             pass
     elif sys.platform == "darwin":
@@ -306,9 +375,12 @@ def _task_block_reason(
         ).fetchone()[0]
         if int(unread_n) + int(running_m) >= wip_cap:
             return ("wait", f"backpressure: unread+reserved={int(unread_n)+int(running_m)}>={wip_cap}")
-    free = free_ram_mb if free_ram_mb is not None else probe_memory_mb().get("free_mb")
+    mem = probe_memory_mb() if free_ram_mb is None else {"free_mb": free_ram_mb}
+    free = mem.get("free_mb")
     if free is not None and free < ram_floor_mb:
         return ("wait", f"ram below floor ({free}MB < {ram_floor_mb}MB)")
+    if mem.get("pids_headroom") is not None and int(mem["pids_headroom"]) < 32:
+        return ("wait", f"cgroup pids headroom below floor ({mem['pids_headroom']} < 32)")
     if spec.get("write") and spec.get("cwd"):
         raw_df = os.environ.get("SUMMON_DISK_FLOOR_MB")
         disk_floor_mb = int(raw_df.strip()) if (raw_df and raw_df.strip().isdigit()) else 2048
@@ -552,8 +624,14 @@ def probe_cli_default_model(cli: str, account_home: str | None = None) -> dict[s
                 candidates.append((Path(os.environ["XDG_CONFIG_HOME"]) / "opencode" / "opencode.json", "json", ("model",)))
             candidates.append((Path.home() / ".config" / "opencode" / "opencode.json", "json", ("model",)))
     elif cli_key == "kimi":
-        base = Path(home) if home else Path.home() / ".kimi"
-        candidates.append((base / "config.toml", "toml", ("default_model", "model")))
+        if home:
+            candidates.append((Path(home) / "config.toml", "toml", ("default_model", "model")))
+        else:
+            if os.environ.get("KIMI_CODE_HOME"):
+                candidates.append((Path(os.environ["KIMI_CODE_HOME"]) / "config.toml", "toml", ("default_model", "model")))
+            if os.environ.get("KIMI_HOME"):
+                candidates.append((Path(os.environ["KIMI_HOME"]) / "config.toml", "toml", ("default_model", "model")))
+            candidates.append((Path.home() / ".kimi" / "config.toml", "toml", ("default_model", "model")))
     else:
         return {"model": None, "source": None}
 

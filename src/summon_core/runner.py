@@ -24,7 +24,7 @@ from summon_core.lease import FAR_FUTURE_MS, acquire_lease, release_leases
 from summon_core.live_codex import run_codex_app_server_turn
 from summon_core.liveness import LivenessTracker
 from summon_core.proc import (
-    close_job, is_process_alive, kill_pid_tree, process_birth_token, spawn_contained, stop_tree,
+    birth_token_pid, close_job, is_process_alive, kill_pid_tree, process_birth_token, spawn_contained, stop_tree,
     verify_descendants_dead,
 )
 from summon_core.store import Store, canonical_json, now_ms
@@ -42,19 +42,19 @@ def reconcile_running_attempts(store: Store) -> list[int]:
     dead_rows = []
     for r in rows:
         if r["supervisor"]:
-            try:
-                spid = int(str(r["supervisor"]).split(":")[1])
-                if is_process_alive(spid, r["supervisor"]):
-                    continue
-            except Exception:
-                pass
+            spid = birth_token_pid(r["supervisor"])
+            if spid and is_process_alive(spid, r["supervisor"]):
+                continue
         if not r["pid"]:
             tree_dead = (r["launch_state"] != "spawning") and (not r["scope_unit"])
         elif not r["birth"]:
             tree_dead = False
         elif is_process_alive(r["pid"], r["birth"]):
             # Supervisor is dead -> kill surviving orphaned child tree before marking uncertain
-            tree_dead = bool(kill_pid_tree(r["pid"], r["birth"]))
+            tree_dead = bool(
+                kill_pid_tree(r["pid"], r["birth"], scope_unit=r["scope_unit"])
+                if r["scope_unit"] else kill_pid_tree(r["pid"], r["birth"])
+            )
         else:
             tree_dead = bool(verify_descendants_dead(r["pid"], r["birth"], scope_unit=r["scope_unit"]))
         dead_rows.append((r, tree_dead))
@@ -67,13 +67,8 @@ def reconcile_running_attempts(store: Store) -> list[int]:
     )
     dead_fin = []
     for r in fin_rows:
-        sup_alive = False
-        if r["supervisor"]:
-            try:
-                spid = int(str(r["supervisor"]).split(":")[1])
-                sup_alive = is_process_alive(spid, r["supervisor"])
-            except Exception:
-                sup_alive = False
+        spid = birth_token_pid(r["supervisor"])
+        sup_alive = bool(spid and is_process_alive(spid, r["supervisor"]))
         if not sup_alive:
             dead_fin.append(r)
 
@@ -86,7 +81,12 @@ def reconcile_running_attempts(store: Store) -> list[int]:
                 conn.execute("UPDATE lease SET indeterminate = 1, expires = ? WHERE holder = ?", (FAR_FUTURE_MS, r["id"]))
             else:
                 conn.execute("DELETE FROM lease WHERE holder = ? AND indeterminate = 0", (r["id"],))
-            conn.execute("UPDATE attempt SET ended = ?, phase = 'uncertain', error = 'supervisor_crashed' WHERE id = ?", (ts, r["id"]))
+            conn.execute(
+                "UPDATE attempt SET ended = ?, phase = 'uncertain', error = 'supervisor_crashed', "
+                "launch_state = CASE WHEN launch_state = 'spawning' THEN 'aborted' ELSE launch_state END "
+                "WHERE id = ?",
+                (ts, r["id"]),
+            )
             store.expire_attempt_controls(int(r["id"]), forward_steers_to_mail=True, conn=conn)
             # Recover session_id from live attempt when missing OR superseded by a fresh run
             if r["resume_ref"]:
@@ -368,6 +368,7 @@ def run_attempt(
                 proof=res.get("proof") or "absent", error_kind=res.get("error_kind"),
                 summary=res.get("summary") or "", exit_code=int(res.get("exit_code") or 0),
                 usage=res.get("usage") or {}, session_id=res.get("session_id"), effort_served=res.get("effort_served"),
+                rate_limits=res.get("rate_limits"), cred_exp_ms=res.get("cred_exp_ms"),
                 cli_name=account["cli"],
             )
             return {**res, "steer_mode": steer_mode}
@@ -415,26 +416,36 @@ def run_attempt(
             conn.execute("UPDATE attempt SET launch_state = 'spawning', scope_unit = ? WHERE id = ?", (unit_hint, attempt_id))
         cp = spawn_contained(cmd.argv, cwd=str(cwd), env=env, stdin_pipe=use_stdin, memory_limit_mb=memory_limit_mb, unit_hint=unit_hint)
         with store.tx() as conn:
-            conn.execute("UPDATE attempt SET pid = ?, birth = ?, scope_unit = ?, launch_state = 'running' WHERE id = ?",
-                         (cp.pid, cp.birth, cp.scope_unit, attempt_id))
-
-        tracker = LivenessTracker(
-            startup_timeout_s=min(120.0, wall_timeout_s),
-            silence_timeout_s=silence_timeout_s,
-            wall_timeout_s=wall_timeout_s,
-        )
-        t_out = threading.Thread(target=_drain_stream, args=(cp.proc.stdout, out_chunks, tracker, log_fh, log_lock, line_q, stdout_eof), daemon=True)
-        t_err = threading.Thread(target=_drain_stream, args=(cp.proc.stderr, err_chunks, tracker, log_fh, log_lock, None), daemon=True)
-        t_out.start()
-        t_err.start()
-        if use_stdin and cp.proc.stdin is not None:
-            t_in = threading.Thread(target=_stdin_writer_loop, args=(cp.proc.stdin, write_q), daemon=True)
-            t_in.start()
-            if cmd.stdin_text is not None:
-                write_q.put((cmd.stdin_text.encode("utf-8"), None))
-            if not cmd.keep_stdin_open:
-                write_q.put(None)
-                stdin_eof_sent = True
+            cur = conn.execute(
+                "UPDATE attempt SET pid = ?, birth = ?, scope_unit = ?, launch_state = 'running' "
+                "WHERE id = ? AND ended IS NULL AND launch_state = 'spawning'",
+                (cp.pid, cp.birth, cp.scope_unit, attempt_id),
+            )
+            claimed = cur.rowcount == 1
+        if not claimed:
+            stop_tree(cp, grace_s=1.0)
+            close_job(cp)
+            cp = None
+            immediate_abort = "launch_aborted_by_reconcile"
+            abort_summary = f"attempt {attempt_id} was reconciled before spawn registration completed"
+        if cp is not None:
+            tracker = LivenessTracker(
+                startup_timeout_s=min(120.0, wall_timeout_s),
+                silence_timeout_s=silence_timeout_s,
+                wall_timeout_s=wall_timeout_s,
+            )
+            t_out = threading.Thread(target=_drain_stream, args=(cp.proc.stdout, out_chunks, tracker, log_fh, log_lock, line_q, stdout_eof), daemon=True)
+            t_err = threading.Thread(target=_drain_stream, args=(cp.proc.stderr, err_chunks, tracker, log_fh, log_lock, None), daemon=True)
+            t_out.start()
+            t_err.start()
+            if use_stdin and cp.proc.stdin is not None:
+                t_in = threading.Thread(target=_stdin_writer_loop, args=(cp.proc.stdin, write_q), daemon=True)
+                t_in.start()
+                if cmd.stdin_text is not None:
+                    write_q.put((cmd.stdin_text.encode("utf-8"), None))
+                if not cmd.keep_stdin_open:
+                    write_q.put(None)
+                    stdin_eof_sent = True
 
         def _process_events(limit: int = 64) -> None:
             nonlocal live_session_id, session_locked, first_model_seen, seen_result, control_acked
@@ -513,7 +524,7 @@ def run_attempt(
                 else:
                     store.mark_control(_cid, _st, _rsn)
 
-        while cp.proc.poll() is None:
+        while cp is not None and cp.proc.poll() is None:
             _flush_acks()
             _process_events(64)
             if immediate_abort:
@@ -563,7 +574,7 @@ def run_attempt(
         if cp is not None:
             stop_tree(cp, grace_s=1.0)
             close_job(cp)
-        if not stdin_eof_sent:
+        if not stdin_eof_sent and t_in is not None:
             write_q.put(None)
             stdin_eof_sent = True
         if t_in is not None:
@@ -573,21 +584,24 @@ def run_attempt(
             t_out.join(timeout=5.0)
         if t_err is not None:
             t_err.join(timeout=5.0)
-        if (t_out is not None and t_out.is_alive()) or (cp is not None and not stdout_eof.is_set()):
-            try:
-                if cp is not None and cp.proc.stdout is not None:
-                    cp.proc.stdout.close()
-            except Exception:
-                pass
-            if immediate_abort is None and graceful_stop is None:
-                immediate_abort = "stdout_drain_incomplete"
-                abort_summary = "stdout reader did not reach EOF before timeout"
+        if cp is not None:
+            if (t_out is not None and t_out.is_alive()) or not stdout_eof.is_set():
+                try:
+                    if cp.proc.stdout is not None:
+                        cp.proc.stdout.close()
+                except Exception:
+                    pass
+                if immediate_abort is None and graceful_stop is None:
+                    immediate_abort = "stdout_drain_incomplete"
+                    abort_summary = "stdout reader did not reach EOF before timeout"
+            else:
+                while not line_q.empty():
+                    _process_events(256)
+                    if immediate_abort:
+                        break
+            exit_code = int(cp.proc.returncode or 0) if cp.proc.poll() is not None else -1
         else:
-            while not line_q.empty():
-                _process_events(256)
-                if immediate_abort:
-                    break
-        exit_code = int(cp.proc.returncode or 0) if cp.proc.poll() is not None else -1
+            exit_code = -1
     except BaseException as exc:
         if t_in is not None:
             if not stdin_eof_sent:

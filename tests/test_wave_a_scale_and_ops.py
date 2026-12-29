@@ -233,3 +233,269 @@ def test_wave_a2_linux_flags_finalizing_recovery_indeterminate_and_noop_sync(
     with Store(db) as st2:
         assert int(st2.query_one("PRAGMA user_version")[0]) >= 4
 
+
+def test_wave_a3_linux_boot_id_and_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    import summon_core.proc as proc_mod
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(proc_mod.sys, "platform", "linux")
+        mp.setattr(proc_mod, "_NT", False)
+        mp.setattr(proc_mod, "_linux_boot_id", lambda: "boot-aaa")
+        assert proc_mod.birth_token_pid("linux:12345:99:boot-aaa") == 12345
+        # Foreign-OS birth token fails closed on Linux (leases stay pinned)
+        assert proc_mod.verify_descendants_dead(12345, "win:12345:1") is False
+        assert proc_mod.is_process_alive(12345, "win:12345:1") is False
+        # Uncontained Linux pgid fallback (no scope_unit) fails closed
+        mp.setattr(proc_mod, "process_birth_token", lambda pid: None)
+        assert proc_mod.verify_descendants_dead(12345, "linux:12345:99:boot-aaa") is False
+        # Simulated reboot changes boot ID -> token mismatch -> not alive
+        mp.setattr(proc_mod, "process_birth_token", lambda pid: "linux:12345:99:boot-bbb")
+        assert proc_mod.is_process_alive(12345, "linux:12345:99:boot-aaa") is False
+        assert proc_mod.kill_pid_tree(12345, "linux:12345:99:boot-aaa") is False
+
+
+def test_wave_a3_merge_claim_and_manual_reconcile(tmp_path: Path) -> None:
+    import os
+    from summon_core.contract import dispatch_verb
+    from summon_core.proc import process_birth_token
+
+    repo = tmp_path / "rmc"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+    (repo / "a.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
+    subprocess.run(["git", "checkout", "-qb", "feat"], cwd=repo, check=True)
+    (repo / "a.txt").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "feat"], cwd=repo, check=True)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=repo, check=True)
+
+    sr = tmp_path / "sr_mc"
+    with open_store(sr) as st:
+        st.upsert_account("a1", "claude", "default:claude")
+        tid = st.add_task({"title": "m", "prompt": "p", "write": True, "cwd": str(repo)})
+        aid = int(st._conn.execute("INSERT INTO attempt(task, account, head, ended, started, ruling_rev) VALUES (?, 'a1', ?, ?, ?, 0)", (tid, head, now_ms(), now_ms())).lastrowid)
+        st.set_task_state(tid, "ready", head=head)
+        st._conn.execute("INSERT INTO gate_receipt(attempt, stage, sha, argv_json, exit_code, log_sha256, at, ruling_rev) VALUES (?, 'head_green', ?, '[]', 0, 'ok', ?, 0)", (aid, head, now_ms()))
+
+        # Active merge:<tid> lease blocks ruling_rev, reply, cancel, hold, requeue, assign, and duplicate merge
+        fence = acquire_lease(st, f"merge:{tid}", aid, ttl_ms=30_000)
+        assert fence is not None
+        with pytest.raises(RuntimeError, match="merge in progress"):
+            st.increment_ruling_rev(tid, "stop merge")
+        assert dispatch_verb("task", {"action": "reply", "title": str(tid), "prompt": "r", "cwd": str(repo)}, state_root=sr)["ok"] is False
+        assert dispatch_verb("task", {"action": "cancel", "title": str(tid), "cwd": str(repo)}, state_root=sr)["ok"] is False
+        assert dispatch_verb("task", {"action": "hold", "title": str(tid), "cwd": str(repo)}, state_root=sr)["ok"] is False
+        assert dispatch_verb("task", {"action": "requeue", "title": str(tid), "cwd": str(repo)}, state_root=sr)["ok"] is False
+        assert dispatch_verb("task", {"action": "assign", "title": str(tid), "cli": "claude", "cwd": str(repo)}, state_root=sr)["ok"] is False
+        dup = merge_gate(st, tid, repo, sr, target_branch="main")
+        assert dup["ok"] is False and "merge already in progress" in dup["reason"]
+
+        # Release merge claim -> merge_gate succeeds and leaves zero merge:<tid> leases
+        release_leases(st, aid, resource=f"merge:{tid}", fence=fence)
+        mg = merge_gate(st, tid, repo, sr, target_branch="main")
+        assert mg["ok"] is True and st.get_task(tid)["state"] == "done"
+        assert st.query_one("SELECT 1 FROM lease WHERE resource = ?", (f"merge:{tid}",)) is None
+
+        # Manual reconcile refuses live supervisor, succeeds when dead & aborts spawning attempt
+        t_rec = st.add_task({"title": "unk", "prompt": "p", "cwd": str(repo)})
+        sup_live = process_birth_token(os.getpid())
+        aid_rec = int(st._conn.execute(
+            "INSERT INTO attempt(task, account, started, supervisor, scope_unit, launch_state) VALUES (?, 'a1', ?, ?, 'summon-rec.scope', 'spawning')",
+            (t_rec, now_ms(), sup_live),
+        ).lastrowid)
+        st.set_task_state(t_rec, "unknown")
+        acquire_lease(st, "wt:rec", aid_rec)
+        ref_rec = dispatch_verb("task", {"action": "reconcile", "title": str(t_rec), "cwd": str(repo)}, state_root=sr)
+        assert ref_rec["ok"] is False and ref_rec["state"] == "unknown"
+
+        st._conn.execute("UPDATE attempt SET supervisor = 'dead:999999' WHERE id = ?", (aid_rec,))
+        st._conn.commit()
+        ok_rec = dispatch_verb("task", {"action": "reconcile", "title": str(t_rec), "requeue": True, "cwd": str(repo)}, state_root=sr)
+        assert ok_rec["ok"] is True and ok_rec["state"] == "queued"
+        arow = st.query_one("SELECT ended, launch_state FROM attempt WHERE id = ?", (aid_rec,))
+        assert arow["ended"] is not None and arow["launch_state"] == "aborted"
+        assert st.query_one("SELECT 1 FROM lease WHERE resource = 'wt:rec'") is None
+        ev = st.query_one("SELECT data_json FROM event WHERE task = ? AND kind = 'task.reconciled' ORDER BY seq DESC LIMIT 1", (t_rec,))
+        ev_data = json.loads(ev["data_json"])
+        assert ev_data["launch_state"] in ("spawning", "aborted") and ev_data["scope_unit"] == "summon-rec.scope"
+
+
+def test_wave_a3_blocked_head_wave_refill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from summon_adapters.base import AuthStatus, ParsedTurn, StreamEvent, TurnCommand
+    from summon_core.contract import _run_wave_parallel
+
+    class _FastStub:
+        name = "claude"
+        supports_read_only = True
+        isolation_level = "verified"
+        home_env_var = "CLAUDE_CONFIG_DIR"
+        steer_mode = "live"
+
+        def build_command(self, req):
+            import sys
+            return TurnCommand(argv=[sys.executable, "-c", "print('ok')"])
+
+        def parse_event(self, ln):
+            return StreamEvent("other")
+
+        def parse_output(self, stdout, stderr, rc):
+            return ParsedTurn(ok=True, text="ok", summary="ok", served_model="m1", served_vendor="anthropic", proof="reported")
+
+        def probe_auth(self, account_home=None):
+            return AuthStatus("authenticated", "ok")
+
+        def probe_quota(self, account_home=None):
+            return []
+
+    monkeypatch.setattr("summon_core.runner.get_adapter", lambda _n: _FastStub())
+    monkeypatch.setattr("summon_core.capacity.get_adapter", lambda _n: _FastStub())
+    sr = tmp_path / "sr_refill"
+    with open_store(sr) as st:
+        st.upsert_account("dead_acc", "claude", "default:claude", auth="expired")
+        st.upsert_account("live_acc", "codex", "default:codex", auth="authenticated")
+        t1 = st.add_task({"title": "blocked", "prompt": "p", "account": "dead_acc", "strict_route": True, "cwd": str(tmp_path)})
+        t2 = st.add_task({"title": "eligible", "prompt": "p", "account": "live_acc", "cwd": str(tmp_path)})
+        t3 = st.add_task({"title": "dep", "prompt": "p", "account": "live_acc", "cwd": str(tmp_path)}, after=[t1])
+
+    outs = _run_wave_parallel(sr, max_workers=1)
+    by_task = {r["task"]: r["state"] for r in outs}
+    assert by_task[t1] == "held"
+    assert by_task[t2] == "done"
+    with open_store(sr) as st:
+        assert st.get_task(t3)["state"] == "queued"
+
+
+def test_wave_a3_codex_inferred_proof_and_turnless_rate_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from summon_adapters.base import AuthStatus, StreamEvent, TurnCommand
+    from summon_core.runner import run_attempt
+
+    srv = tmp_path / "mock_cx_rl.py"
+    srv.write_text(
+        "import json,sys\n"
+        "for raw in sys.stdin:\n"
+        "  msg=json.loads(raw); m=msg.get('method'); rid=msg.get('id')\n"
+        "  if m=='initialize': print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{}}),flush=True)\n"
+        "  elif m=='thread/start':\n"
+        "    print(json.dumps({'jsonrpc':'2.0','method':'account/rateLimits/updated','params':{'rateLimits':{'primary':{'usedPercent':40,'windowDurationMins':300,'resetsAt':1900000000}}}}),flush=True)\n"
+        "    print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'thread':{'id':'th-RL'},'model':'cx-default-m'}}),flush=True)\n"
+        "  elif m=='turn/start':\n"
+        "    print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'turn':{'id':'turn-RL'}}}),flush=True)\n"
+        "    print(json.dumps({'jsonrpc':'2.0','method':'item/completed','params':{'threadId':'th-RL','turnId':'turn-RL','item':{'id':'r1','type':'agentMessage','text':'DONE'}}}),flush=True)\n"
+        "    print(json.dumps({'jsonrpc':'2.0','method':'turn/completed','params':{'threadId':'th-RL','turn':{'id':'turn-RL','status':'completed'}}}),flush=True)\n"
+        "    break\n",
+        encoding="utf-8",
+    )
+
+    class _CodexStub:
+        name = "codex"
+        supports_read_only = True
+        isolation_level = "verified"
+        home_env_var = "CODEX_HOME"
+        steer_mode = "live"
+
+        def build_command(self, req):
+            return TurnCommand(argv=[sys.executable, str(srv)], keep_stdin_open=True, transport="codex_app_server")
+
+        def parse_event(self, ln):
+            return StreamEvent("other")
+
+        def probe_auth(self, account_home=None):
+            return AuthStatus("authenticated", "ok")
+
+        def probe_quota(self, account_home=None):
+            return []
+
+    monkeypatch.setattr("summon_core.runner.get_adapter", lambda _n: _CodexStub())
+    sr = tmp_path / "sr_cx_rl"
+    with open_store(sr) as st:
+        st.upsert_account("cx", "codex", "default:codex", slots=2, auth="authenticated")
+        ac = st.list_accounts()[0]
+        tid = st.add_task({"prompt": "hi", "cwd": str(tmp_path)})
+        res = run_attempt(st, tid, ac, "hi", tmp_path, sr / "logs", live_steer=True)
+        assert res["ok"] is True
+        assert res["served_model"] == "cx-default-m"
+        assert res["proof"] == "inferred"
+        ac_after = [a for a in st.list_accounts() if a["alias"] == "cx"][0]
+        assert any(w.get("kind") == "5h" and w.get("remaining_pct") == 60.0 for w in ac_after["quota"])
+
+
+def test_wave_a3_canary_skips_turn2_on_failed_turn1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from summon_adapters.base import ParsedTurn, TurnCommand
+    from summon_setup.canary import run_cli_canary
+
+    calls = {"n": 0}
+
+    class _FailTurn1:
+        name = "claude"
+        supports_read_only = True
+        steer_mode = "live"
+
+        def build_command(self, req):
+            import sys
+            return TurnCommand(argv=[sys.executable, "-c", "print('')"])
+
+        def parse_output(self, stdout, stderr, exit_code):
+            calls["n"] += 1
+            return ParsedTurn(ok=False, text="", summary="auth failed", served_model="m1", proof="reported", session_id="s-init", error_kind="auth_expired")
+
+    monkeypatch.setattr("summon_setup.canary.get_adapter", lambda _n: _FailTurn1())
+    monkeypatch.setattr("summon_setup.canary._test_child_dies_on_stop", lambda: True)
+    out = run_cli_canary("claude", model="m1", apply=True, out_path=tmp_path / "cap.json")
+    assert calls["n"] == 1
+    assert out["ok"] is False
+    cap = out["capability"]
+    assert cap["turn2_model_proof"] == "untested"
+    assert cap["live_steer_tested"] is False
+    assert cap["steer_mode_source"] == "adapter_metadata"
+    assert cap["keeps_model"] is None
+    assert cap["model_proven"] is False
+    assert cap["quota_observed"] is False
+    assert cap["auth_expiry_observed"] is False
+
+
+def test_wave_a3_kimi_code_home_and_cgroup_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from summon_core.capacity import _probe_linux_cgroup_limits, probe_cli_default_model
+
+    kc = tmp_path / "kimi_code"
+    kh = tmp_path / "kimi_legacy"
+    ex = tmp_path / "kimi_explicit"
+    for d, m in ((kc, "kimi-code-model"), (kh, "kimi-legacy-model"), (ex, "kimi-explicit-model")):
+        d.mkdir()
+        (d / "config.toml").write_text(f'default_model = "{m}"\n', encoding="utf-8")
+
+    monkeypatch.setenv("KIMI_CODE_HOME", str(kc))
+    monkeypatch.setenv("KIMI_HOME", str(kh))
+    assert probe_cli_default_model("kimi")["model"] == "kimi-code-model"
+    assert probe_cli_default_model("kimi", str(ex))["model"] == "kimi-explicit-model"
+    monkeypatch.delenv("KIMI_CODE_HOME")
+    assert probe_cli_default_model("kimi")["model"] == "kimi-legacy-model"
+
+    cg_root = tmp_path / "cgroup"
+    slice_dir = cg_root / "user.slice"
+    app_dir = slice_dir / "app.slice"
+    app_dir.mkdir(parents=True)
+    (cg_root / "memory.max").write_text("max\n", encoding="utf-8")
+    (cg_root / "memory.current").write_text("1000\n", encoding="utf-8")
+    (slice_dir / "memory.max").write_text(str(1024 * 1048576) + "\n", encoding="utf-8")
+    (slice_dir / "memory.current").write_text(str(256 * 1048576) + "\n", encoding="utf-8")
+    (slice_dir / "pids.max").write_text("500\n", encoding="utf-8")
+    (slice_dir / "pids.current").write_text("450\n", encoding="utf-8")
+    (app_dir / "memory.max").write_text(str(512 * 1048576) + "\n", encoding="utf-8")
+    (app_dir / "memory.current").write_text(str(400 * 1048576) + "\n", encoding="utf-8")
+    (app_dir / "pids.max").write_text("100\n", encoding="utf-8")
+    (app_dir / "pids.current").write_text("80\n", encoding="utf-8")
+    proc_cg = tmp_path / "self_cgroup"
+    proc_cg.write_text("0::/user.slice/app.slice\n", encoding="utf-8")
+
+    lim = _probe_linux_cgroup_limits(cgroup_root=cg_root, proc_cgroup=proc_cg)
+    assert lim["total_mb"] == 512
+    assert lim["free_mb"] == 112
+    assert lim["pids_headroom"] == 20
+
+

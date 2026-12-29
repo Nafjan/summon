@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from summon_core.lease import acquire_lease, release_leases
 from summon_core.proc import run_flags
 from summon_core.store import (
     Store,
@@ -214,7 +215,10 @@ def merge_gate(
         anc = _git(["merge-base", "--is-ancestor", old_target, new_sha], repo_cwd, check=False)
         if anc.returncode != 0:
             return {"ok": False, "reason": "non-fast-forward target update rejected"}
-        # Short tx 1: revalidate state, head, latest attempt, receipt & ruling_rev before Git I/O
+        # Short tx 1: revalidate state, head, latest attempt, receipt & ruling_rev and claim merge:<task_id>
+        merge_res = f"merge:{int(task_id)}"
+        merge_fence: int | None = None
+        merge_released = False
         with store.tx() as conn:
             tr = conn.execute("SELECT state, head, ruling_rev FROM task WHERE id = ?", (int(task_id),)).fetchone()
             if not tr or tr["state"] not in ("ready", "done") or tr["head"] != task["head"]:
@@ -233,21 +237,38 @@ def merge_gate(
                     or cur_rec["sha"] != task["head"]
                     or int(cur_rec["ruling_rev"] or 0) != int(tr["ruling_rev"] or 0)):
                 return {"ok": False, "reason": "latest head_green receipt changed or failed during prospective merge"}
-        # Perform Git ref update OUTSIDE BEGIN IMMEDIATE so slow Git I/O never stalls fleet SQLite writes
-        if checked == target_branch:
-            ff = _git(["merge", "--ff-only", new_sha], repo_cwd, check=False)
-            if ff.returncode != 0:
-                return {"ok": False, "reason": f"fast-forward failed: {ff.stderr.strip()}"}
-        else:
-            upd = _git(["update-ref", ref_name, new_sha, old_target], repo_cwd, check=False)
-            if upd.returncode != 0:
-                return {"ok": False, "reason": f"atomic update-ref failed (target moved): {upd.stderr.strip()}"}
-        # Short tx 2: record merged completion
-        with store.tx() as conn:
-            conn.execute("UPDATE task SET state = 'done', head = ?, reason = ? WHERE id = ?",
-                         (new_sha, f"merged into {target_branch}", int(task_id)))
-            store.append_event("task.state", {"state": "done", "head": new_sha, "reason": f"merged into {target_branch}"},
-                               task_id=int(task_id), conn=conn)
+            existing_mc = conn.execute(
+                "SELECT holder FROM lease WHERE resource = ? AND (indeterminate = 1 OR expires > ?)",
+                (merge_res, now_ms()),
+            ).fetchone()
+            if existing_mc is not None:
+                return {"ok": False, "reason": "merge already in progress for this task"}
+            merge_fence = acquire_lease(store, merge_res, int(receipt["attempt"]), ttl_ms=30_000, conn=conn)
+            if merge_fence is None:
+                return {"ok": False, "reason": "could not acquire merge claim"}
+        try:
+            # Perform Git ref update OUTSIDE BEGIN IMMEDIATE while merge:<task_id> claim blocks conflicting rulings/cancels
+            if checked == target_branch:
+                if git_head(repo_cwd) != old_target:
+                    return {"ok": False, "reason": "target branch moved before fast-forward"}
+                ff = _git(["merge", "--ff-only", new_sha], repo_cwd, check=False)
+                if ff.returncode != 0:
+                    return {"ok": False, "reason": f"fast-forward failed: {ff.stderr.strip()}"}
+            else:
+                upd = _git(["update-ref", ref_name, new_sha, old_target], repo_cwd, check=False)
+                if upd.returncode != 0:
+                    return {"ok": False, "reason": f"atomic update-ref failed (target moved): {upd.stderr.strip()}"}
+            # Short tx 2: record merged completion and atomically release merge claim
+            with store.tx() as conn:
+                conn.execute("UPDATE task SET state = 'done', head = ?, reason = ? WHERE id = ?",
+                             (new_sha, f"merged into {target_branch}", int(task_id)))
+                store.append_event("task.state", {"state": "done", "head": new_sha, "reason": f"merged into {target_branch}"},
+                                   task_id=int(task_id), conn=conn)
+                release_leases(store, int(receipt["attempt"]), resource=merge_res, fence=merge_fence, conn=conn)
+                merge_released = True
+        finally:
+            if not merge_released and merge_fence is not None:
+                release_leases(store, int(receipt["attempt"]), resource=merge_res, fence=merge_fence)
     finally:
         remove_worktree(repo_cwd, wt_path, force=True)
 
