@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import sys
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
@@ -27,10 +28,13 @@ from summon_core.capacity import (
     release_hold,
     sync_accounts_from_registry,
 )
-from summon_core.gate import bisect_fault, merge_gate, run_check, why_claim
+from summon_core.gate import bisect_fault, merge_gate, reconcile_merge_claim, run_check, why_claim
 from summon_core.lease import pick_next_queued, release_leases, wip_counts
 from summon_core.mail import cancel_message, list_unread, pull_unread, send_message
-from summon_core.proc import birth_token_pid, is_process_alive, kill_pid_tree, process_birth_token, stop_scope_unit
+from summon_core.proc import (
+    birth_token_pid, is_process_alive, kill_pid_tree, process_birth_token, stop_scope_unit,
+    verify_descendants_dead,
+)
 from summon_core.runner import reconcile_running_attempts, run_attempt
 from summon_core.store import MAX_MESSAGE_CHARS, Store, now_ms
 from summon_core.worktree import (
@@ -529,6 +533,14 @@ def execute_task(
                 return compact("run", ok=False, task=task_id, state=final_st, exit_code=res.get("exit_code"),
                                summary=res.get("summary") or "interrupted", log_path=res.get("log_path"),
                                reason=ek, extra={**model_extra, "dirty_files": d_files, **({"worktree": str(run_cwd)} if write_mode else {})})
+            if ek == "cleanup_unverified":
+                final_st = _finalize_owned_task_state(store, task_id, attempt_id, "unknown", reason=ek)
+                return compact(
+                    "run", ok=False, task=task_id, state=final_st, exit_code=res.get("exit_code"),
+                    served_model=res.get("served_model"), served_vendor=res.get("served_vendor"),
+                    proof=res.get("proof"), summary=res.get("summary") or ek,
+                    log_path=res.get("log_path"), reason=ek, extra=model_extra or None,
+                )
             final_st = _finalize_owned_task_state(store, task_id, attempt_id, "failed", reason=ek)
             return compact(
                 "run", ok=False, task=task_id, state=final_st, exit_code=res.get("exit_code"),
@@ -919,6 +931,12 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                     return compact("task", ok=False, task=tid, summary=f"task {tid} not found")
                 if trow["state"] != "unknown":
                     return compact("task", ok=False, task=tid, state=trow["state"], summary=f"t-{tid} is {trow['state']}, not unknown")
+                repo_cwd = Path(args.get("cwd") or Path.cwd()).resolve()
+                mc_st = reconcile_merge_claim(store, tid, repo_cwd)
+                if mc_st == "active":
+                    return compact("task", ok=False, task=tid, state="unknown", summary=f"refused: merge in progress for t-{tid}")
+                if mc_st == "committed":
+                    return compact("task", ok=True, task=tid, state="done", summary=f"reconciled committed merge for t-{tid}")
                 att = store.query_one(
                     "SELECT id, pid, birth, supervisor, scope_unit, launch_state, ended FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1",
                     (tid,),
@@ -931,7 +949,16 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                         kill_pid_tree(att["pid"], att["birth"], scope_unit=att["scope_unit"])
                         if is_process_alive(att["pid"], att["birth"]):
                             return compact("task", ok=False, task=tid, state="unknown", summary=f"refused: child process for t-{tid} is still alive")
-                    if att["scope_unit"]:
+                    if att["scope_unit"] and sys.platform == "linux":
+                        scope_dead = stop_scope_unit(att["scope_unit"]) or verify_descendants_dead(
+                            att["pid"], att["birth"], scope_unit=att["scope_unit"]
+                        )
+                        if not scope_dead:
+                            return compact(
+                                "task", ok=False, task=tid, state="unknown",
+                                summary=f"refused: scope {att['scope_unit']} termination unverified; lease kept indeterminate",
+                            )
+                    elif att["scope_unit"]:
                         stop_scope_unit(att["scope_unit"])
                 new_st = "queued" if args.get("requeue") else "held"
                 with store.tx() as conn:

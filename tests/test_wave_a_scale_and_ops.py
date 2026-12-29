@@ -499,3 +499,258 @@ def test_wave_a3_kimi_code_home_and_cgroup_limits(tmp_path: Path, monkeypatch: p
     assert lim["pids_headroom"] == 20
 
 
+def test_wave_a4_delayed_launcher_stop_and_boot_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    import summon_core.proc as proc_mod
+    import summon_core.proc_linux as pl_mod
+
+    class _FakeProc:
+        def __init__(self, refuse_exit: bool = False) -> None:
+            self.pid = 7777
+            self.alive = True
+            self.refuse_exit = refuse_exit
+            self.terminated = 0
+            self.killed = 0
+
+        def poll(self):
+            return None if self.alive else 0
+
+        def wait(self, timeout=None):
+            if self.alive:
+                raise subprocess.TimeoutExpired("fake", timeout or 0)
+            return 0
+
+        def terminate(self):
+            self.terminated += 1
+            if not self.refuse_exit:
+                self.alive = False
+
+        def kill(self):
+            self.killed += 1
+            if not self.refuse_exit:
+                self.alive = False
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(proc_mod.sys, "platform", "linux")
+        mp.setattr(proc_mod, "_NT", False)
+        mp.setattr(proc_mod, "_linux_boot_id", lambda: "boot-new")
+        calls = {"stop": 0, "dead": 0}
+        mp.setattr(pl_mod, "stop_scope", lambda u, g=2.0: (calls.__setitem__("stop", calls["stop"] + 1) or True))
+        mp.setattr(pl_mod, "unit_dead", lambda u: (calls.__setitem__("dead", calls["dead"] + 1) or True))
+
+        # Delayed launcher still alive after first stop_scope -> terminated, then scope re-stopped!
+        fp = _FakeProc(refuse_exit=False)
+        cp = proc_mod.ContainedProcess(proc=fp, pgid=7777, contained=True, scope_unit="summon-a4.scope")
+        assert proc_mod.stop_tree(cp, grace_s=0.1) is True
+        assert fp.terminated == 1 and calls["stop"] == 2 and calls["dead"] >= 1
+
+        # Launcher refuses to exit -> stop_tree MUST return False!
+        fp_stuck = _FakeProc(refuse_exit=True)
+        cp_stuck = proc_mod.ContainedProcess(proc=fp_stuck, pgid=7777, contained=True, scope_unit="summon-a4b.scope")
+        assert proc_mod.stop_tree(cp_stuck, grace_s=0.1) is False
+
+        # Different-boot token and legacy 3-part token NEVER send os.killpg!
+        sig_calls: list[tuple[int, int]] = []
+        mp.setattr(proc_mod.os, "killpg", lambda pg, sig: sig_calls.append((pg, sig)), raising=False)
+        mp.setattr(proc_mod, "process_birth_token", lambda pid: None)
+        assert proc_mod.verify_descendants_dead(123, "linux:123:99:boot-old") is False
+        assert proc_mod.verify_descendants_dead(123, "linux:123:99") is False
+        assert proc_mod.kill_pid_tree(123, "linux:123:99:boot-old") is False
+        assert sig_calls == []
+
+        # Conservative pre-upgrade 3-part token matches live process in is_process_alive
+        mp.setattr(proc_mod, "process_birth_token", lambda pid: "linux:123:99:boot-new")
+        assert proc_mod.is_process_alive(123, "linux:123:99") is True
+
+
+def test_wave_a4_failed_stop_pins_leases_and_dead_fin_and_missing_exe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from summon_adapters.base import AuthStatus, ParsedTurn, StreamEvent, TurnCommand
+    from summon_core.runner import reconcile_running_attempts, run_attempt
+
+    class _OkStub:
+        name = "claude"
+        supports_read_only = True
+        isolation_level = "verified"
+        home_env_var = "CLAUDE_CONFIG_DIR"
+        steer_mode = "live"
+
+        def build_command(self, req):
+            return TurnCommand(argv=[sys.executable, "-c", "print('{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\"}')"])
+
+        def parse_event(self, ln):
+            return StreamEvent("result", text="ok")
+
+        def parse_output(self, stdout, stderr, rc):
+            return ParsedTurn(ok=True, text="ok", summary="ok", served_model="m1", served_vendor="anthropic", proof="reported")
+
+        def probe_auth(self, account_home=None):
+            return AuthStatus("authenticated", "ok")
+
+        def probe_quota(self, account_home=None):
+            return []
+
+    sr = tmp_path / "sr_a4_stop"
+    with open_store(sr) as st:
+        st.upsert_account("a1", "claude", "default:claude", slots=2, auth="authenticated")
+        ac = st.list_accounts()[0]
+        tid = st.add_task({"prompt": "hi", "cwd": str(tmp_path), "write": True})
+        aid = int(st._conn.execute("INSERT INTO attempt(task, account, started) VALUES (?, 'a1', ?)", (tid, now_ms())).lastrowid)
+        st.set_task_state(tid, "running")
+        acquire_lease(st, "wt:stopfail", aid)
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("summon_core.runner.get_adapter", lambda _n: _OkStub())
+            mp.setattr("summon_core.runner.stop_tree", lambda cp, grace_s=1.0: False)
+            res = run_attempt(st, tid, ac, "hi", tmp_path, sr / "logs", permission="write", attempt_id=aid)
+        assert res["ok"] is False and res["error_kind"] == "cleanup_unverified"
+        lrow = st.query_one("SELECT indeterminate FROM lease WHERE resource = 'wt:stopfail'")
+        assert lrow is not None and int(lrow["indeterminate"]) == 1
+
+        # Codex path also honors cleanup_verified=False and pins lease indeterminate!
+        t_cx = st.add_task({"prompt": "hi", "cwd": str(tmp_path)})
+        a_cx = int(st._conn.execute("INSERT INTO attempt(task, account, started) VALUES (?, 'a1', ?)", (t_cx, now_ms())).lastrowid)
+        acquire_lease(st, "wt:cxstop", a_cx)
+
+        class _CxCmdStub(_OkStub):
+            name = "codex"
+            def build_command(self, req):
+                return TurnCommand(argv=["unused"], transport="codex_app_server")
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("summon_core.runner.get_adapter", lambda _n: _CxCmdStub())
+            mp.setattr(
+                "summon_core.runner.run_codex_app_server_turn",
+                lambda *a, **k: {"ok": False, "error_kind": "cleanup_unverified", "cleanup_verified": False, "summary": "unverified", "exit_code": 1},
+            )
+            rcx = run_attempt(st, t_cx, ac, "hi", tmp_path, sr / "logs", attempt_id=a_cx)
+        assert rcx["ok"] is False and rcx["error_kind"] == "cleanup_unverified"
+        assert int(st.query_one("SELECT indeterminate FROM lease WHERE resource = 'wt:cxstop'")["indeterminate"]) == 1
+
+        # dead_fin keeps worktree lease pinned when Linux scope stop is unproven!
+        t_df = st.add_task({"prompt": "df", "write": True})
+        a_df = int(st._conn.execute(
+            "INSERT INTO attempt(task, account, started, ended, pid, birth, supervisor, scope_unit) "
+            "VALUES (?, 'a1', 1, 2, 999, 'linux:999:1:b1', 'dead:1', 'summon-df.scope')",
+            (t_df,),
+        ).lastrowid)
+        st.set_task_state(t_df, "running")
+        acquire_lease(st, "wt:df", a_df)
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("summon_core.runner.sys.platform", "linux")
+            mp.setattr("summon_core.runner.is_process_alive", lambda pid, birth=None: False)
+            mp.setattr("summon_core.runner.stop_scope_unit", lambda u, grace_s=2.0: False)
+            assert t_df in reconcile_running_attempts(st)
+        ldf = st.query_one("SELECT indeterminate FROM lease WHERE resource = 'wt:df'")
+        assert ldf is not None and int(ldf["indeterminate"]) == 1
+
+        # Missing executable raises FileNotFoundError (NOT UnboundLocalError) & closes spawning attempt
+        t_me = st.add_task({"prompt": "missing", "cwd": str(tmp_path)})
+        a_me = int(st._conn.execute("INSERT INTO attempt(task, account, started) VALUES (?, 'a1', ?)", (t_me, now_ms())).lastrowid)
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("summon_core.runner.get_adapter", lambda _n: _OkStub())
+            mp.setattr("summon_core.runner.spawn_contained", lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("no such binary")))
+            with pytest.raises(FileNotFoundError):
+                run_attempt(st, t_me, ac, "missing", tmp_path, sr / "logs", attempt_id=a_me)
+        ar_me = st.query_one("SELECT ended, launch_state FROM attempt WHERE id = ?", (a_me,))
+        assert ar_me["ended"] is not None and ar_me["launch_state"] != "spawning"
+
+
+def test_wave_a4_stream_tail_and_progress_timeout() -> None:
+    import io
+    from summon_core.liveness import LivenessTracker
+    from summon_core.runner import _BoundedStreamCapture, _drain_stream
+
+    cap = _BoundedStreamCapture(head_cap=1024, tail_cap=4096)
+    head_line = b'{"type":"init","id":"s1"}\n'
+    pad_line = b'{"type":"pad","x":"' + b"a" * 100 + b'"}\n'
+    term_line = b'{"type":"result","subtype":"success","result":"TAIL_OK"}\n'
+    raw = head_line + pad_line * 200 + term_line
+    pipe = io.BytesIO(raw)
+    lt = LivenessTracker(started_at=0.0)
+    log_buf = io.BytesIO()
+    _drain_stream(pipe, cap, lt, log_buf, threading.Lock())
+    val = cap.getvalue()
+    assert val.startswith(head_line)
+    assert val.endswith(term_line)
+    assert len(val) <= 1024 + 4096 + 16
+
+    # Heartbeat-only output triggers progress_timeout at 3s instead of waiting for 60s wall limit
+    lt2 = LivenessTracker(startup_timeout_s=3.0, silence_timeout_s=3.0, wall_timeout_s=60.0, started_at=0.0)
+    lt2.mark_output(now=1.0)
+    lt2.mark_output(now=2.0)
+    assert lt2.check(now=2.5) is None
+    lt2.mark_output(now=3.0)
+    assert lt2.check(now=3.1) == "progress_timeout"
+    lt2.mark_progress(now=3.1)
+    assert lt2.check(now=4.0) is None
+
+
+def test_wave_a4_pinned_merge_claim_and_reconcile_refusal(tmp_path: Path) -> None:
+    from summon_core.contract import dispatch_verb
+    from summon_core.gate import reconcile_merge_claim
+    from summon_core.lease import FAR_FUTURE_MS
+
+    repo = tmp_path / "rm_a4"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+    (repo / "a.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
+    old_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    subprocess.run(["git", "checkout", "-qb", "feat"], cwd=repo, check=True)
+    (repo / "a.txt").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "feat"], cwd=repo, check=True)
+    new_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=repo, check=True)
+
+    sr = tmp_path / "sr_a4_m"
+    with open_store(sr) as st:
+        st.upsert_account("a1", "claude", "default:claude")
+        # 1. Dead merger with ref NOT moved -> rolled_back and claim deleted
+        t1 = st.add_task({"title": "rb", "prompt": "p", "write": True, "cwd": str(repo)})
+        aid1 = int(st._conn.execute("INSERT INTO attempt(task, account, head, ended, started) VALUES (?, 'a1', ?, 1, 1)", (t1, new_sha)).lastrowid)
+        st.set_task_state(t1, "ready", head=new_sha)
+        f1 = st.append_event("merge.claim", {"ref_name": "refs/heads/main", "target_branch": "main", "old_target": old_sha, "new_sha": new_sha, "supervisor": "dead:99999"}, task_id=t1)
+        st._conn.execute("INSERT INTO lease(resource, holder, fence, expires, indeterminate) VALUES (?, ?, ?, ?, 1)", (f"merge:{t1}", aid1, f1, FAR_FUTURE_MS))
+        st._conn.commit()
+        assert reconcile_merge_claim(st, t1, repo) == "rolled_back"
+        assert st.get_task(t1)["state"] == "ready"
+        assert st.query_one("SELECT 1 FROM lease WHERE resource = ?", (f"merge:{t1}",)) is None
+
+        # 2. Dead merger with ref ALREADY moved -> committed and task marked done
+        subprocess.run(["git", "update-ref", "refs/heads/main", new_sha, old_sha], cwd=repo, check=True)
+        t2 = st.add_task({"title": "cm", "prompt": "p", "write": True, "cwd": str(repo)})
+        aid2 = int(st._conn.execute("INSERT INTO attempt(task, account, head, ended, started) VALUES (?, 'a1', ?, 1, 1)", (t2, new_sha)).lastrowid)
+        st.set_task_state(t2, "ready", head=new_sha)
+        f2 = st.append_event("merge.claim", {"ref_name": "refs/heads/main", "target_branch": "main", "old_target": old_sha, "new_sha": new_sha, "supervisor": "dead:99998"}, task_id=t2)
+        st._conn.execute("INSERT INTO lease(resource, holder, fence, expires, indeterminate) VALUES (?, ?, ?, ?, 1)", (f"merge:{t2}", aid2, f2, FAR_FUTURE_MS))
+        st._conn.commit()
+        assert reconcile_merge_claim(st, t2, repo) == "committed"
+        assert st.get_task(t2)["state"] == "done"
+        assert st.query_one("SELECT 1 FROM lease WHERE resource = ?", (f"merge:{t2}",)) is None
+
+        # 3. Manual task reconcile refuses requeue on Linux when scope death is unproven!
+        t3 = st.add_task({"title": "unk_sc", "prompt": "p", "cwd": str(repo)})
+        aid3 = int(st._conn.execute(
+            "INSERT INTO attempt(task, account, started, ended, pid, birth, supervisor, scope_unit) "
+            "VALUES (?, 'a1', 1, 2, 555, 'linux:555:1:b1', 'dead:1', 'summon-unk.scope')",
+            (t3,),
+        ).lastrowid)
+        st.set_task_state(t3, "unknown")
+        st._conn.execute("INSERT INTO lease(resource, holder, fence, expires, indeterminate) VALUES ('wt:unksc', ?, 1, ?, 1)", (aid3, FAR_FUTURE_MS))
+        st._conn.commit()
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("summon_core.contract.sys.platform", "linux")
+            mp.setattr("summon_core.contract.stop_scope_unit", lambda u, grace_s=2.0: False)
+            mp.setattr("summon_core.contract.verify_descendants_dead", lambda pid, birth=None, **kw: False)
+            r3 = dispatch_verb("task", {"action": "reconcile", "title": str(t3), "requeue": True, "cwd": str(repo)}, state_root=sr)
+        assert r3["ok"] is False and r3["state"] == "unknown"
+        assert st.query_one("SELECT 1 FROM lease WHERE resource = 'wt:unksc'") is not None
+
+
+

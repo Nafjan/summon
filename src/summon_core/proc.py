@@ -315,12 +315,44 @@ def stop_tree(cp: ContainedProcess, *, grace_s: float = 2.0) -> bool:
     if sys.platform == "linux" and cp.scope_unit:
         from summon_core import proc_linux
 
-        stopped = proc_linux.stop_scope(cp.scope_unit, grace_s)
+        stopped = bool(proc_linux.stop_scope(cp.scope_unit, grace_s))
         try:
-            cp.proc.wait(timeout=max(0.5, grace_s))
+            cp.proc.wait(timeout=max(0.2, grace_s))
         except subprocess.TimeoutExpired:
             pass
-        return stopped
+        if cp.proc.poll() is None:
+            # Launcher may be delayed before registering the scope: stop it directly, then re-stop scope.
+            try:
+                cp.proc.terminate()
+            except OSError:
+                pass
+            if hasattr(os, "killpg"):
+                try:
+                    os.killpg(cp.pgid or cp.proc.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+            try:
+                cp.proc.wait(timeout=max(0.2, grace_s))
+            except subprocess.TimeoutExpired:
+                pass
+            if cp.proc.poll() is None:
+                try:
+                    cp.proc.kill()
+                except OSError:
+                    pass
+                if hasattr(os, "killpg"):
+                    try:
+                        os.killpg(cp.pgid or cp.proc.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                    except OSError:
+                        pass
+                try:
+                    cp.proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    pass
+            if cp.proc.poll() is None:
+                return False
+            stopped = bool(proc_linux.stop_scope(cp.scope_unit, grace_s))
+        return bool(cp.proc.poll() is not None and stopped and proc_linux.unit_dead(cp.scope_unit))
     if _NT:
         if cp.job_handle:
             handle = cp.job_handle
@@ -402,6 +434,14 @@ def birth_token_pid(token: str | None) -> int | None:
     return None
 
 
+def _linux_birth_matches_boot(birth: str | None) -> bool:
+    if sys.platform != "linux" or not birth:
+        return False
+    parts = str(birth).split(":")
+    cur_boot = _linux_boot_id()
+    return bool(len(parts) >= 4 and parts[0] == "linux" and cur_boot and parts[3] == cur_boot)
+
+
 def _birth_matches_os(birth: str | None) -> bool:
     if not birth:
         return False
@@ -476,7 +516,14 @@ def is_process_alive(pid: int | None, birth: str | None) -> bool:
         return False
     if birth is None:
         return True
-    return current == birth
+    if current == birth:
+        return True
+    # Conservative pre-upgrade handling: legacy 3-part Linux tokens without boot_id match a live process.
+    if sys.platform == "linux":
+        b_str = str(birth)
+        if b_str.startswith("linux:") and len(b_str.split(":")) == 3 and current.startswith(b_str + ":"):
+            return True
+    return False
 
 
 def kill_pid_tree(
@@ -488,9 +535,32 @@ def kill_pid_tree(
     if sys.platform == "linux" and scope_unit:
         from summon_core import proc_linux
 
+        proc_linux.stop_scope(scope_unit, grace_s)
         if is_process_alive(pid, birth):
+            if not _linux_birth_matches_boot(birth):
+                return False
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+            except OSError:
+                pass
+            deadline = time.monotonic() + max(0.2, grace_s)
+            while time.monotonic() < deadline and is_process_alive(pid, birth):
+                time.sleep(0.05)
+            if is_process_alive(pid, birth):
+                try:
+                    os.kill(int(pid), getattr(signal, "SIGKILL", signal.SIGTERM))
+                except OSError:
+                    pass
+                k_deadline = time.monotonic() + 0.3
+                while time.monotonic() < k_deadline and is_process_alive(pid, birth):
+                    time.sleep(0.05)
+            if is_process_alive(pid, birth):
+                return False
             proc_linux.stop_scope(scope_unit, grace_s)
-        return bool(proc_linux.unit_dead(scope_unit))
+        return bool(not is_process_alive(pid, birth) and proc_linux.unit_dead(scope_unit))
+    if sys.platform == "linux" and not _linux_birth_matches_boot(birth):
+        # Never send group signals using an earlier boot or missing boot identity.
+        return False
     if not is_process_alive(pid, birth):
         return False
     if _NT:
@@ -557,6 +627,8 @@ def verify_descendants_dead(
     if sys.platform == "linux" and scope_unit:
         from summon_core import proc_linux
 
+        if pid and pid > 0 and is_process_alive(pid, birth):
+            return False
         return bool(proc_linux.unit_dead(scope_unit))
     if not pid or pid <= 0:
         return True
@@ -565,8 +637,8 @@ def verify_descendants_dead(
     if _NT:
         return False
     if sys.platform == "linux":
-        # Best-effort pgid cleanup, then fail closed: uncontained setsid children may survive.
-        if process_birth_token(int(pid)) is None and hasattr(os, "killpg"):
+        # Best-effort pgid cleanup ONLY for current boot, then fail closed without a scope.
+        if _linux_birth_matches_boot(birth) and process_birth_token(int(pid)) is None and hasattr(os, "killpg"):
             for sig in (signal.SIGTERM, getattr(signal, "SIGKILL", signal.SIGTERM)):
                 try:
                     os.killpg(int(pid), sig)

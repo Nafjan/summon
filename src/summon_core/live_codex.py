@@ -67,7 +67,7 @@ def _extract_codex_rate_limits(params: dict[str, Any]) -> list[QuotaWindow]:
     raw = params.get("rateLimits") if "rateLimits" in params else (
         params.get("rate_limits") if "rate_limits" in params else params
     )
-    out: list[RateLimitWindow] = []
+    out: list[QuotaWindow] = []
     if isinstance(raw, list):
         for item in raw:
             if isinstance(item, dict):
@@ -105,7 +105,7 @@ def run_codex_app_server_turn(
     """Run one live Codex app-server turn with ordered non-blocking writes & tree kill."""
     cp = None
     log_lock = threading.Lock()
-    lines_q: queue.Queue[str | None] = queue.Queue()
+    lines_q: queue.Queue[str | None] = queue.Queue(maxsize=4096)
     write_q: queue.Queue[tuple[bytes, int | None] | None] = queue.Queue()
     failed_steer_q: queue.Queue[tuple[int, str]] = queue.Queue()
     write_failed = threading.Event()
@@ -131,11 +131,31 @@ def run_codex_app_server_turn(
                 txt = raw.decode("utf-8", errors="replace").rstrip("\r\n")
                 tracker.mark_output()
                 _log("OUT", txt)
-                lines_q.put(txt)
+                try:
+                    lines_q.put_nowait(txt)
+                except queue.Full:
+                    try:
+                        lines_q.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        lines_q.put_nowait(txt)
+                    except queue.Full:
+                        pass
         except Exception:
             pass
         finally:
-            lines_q.put(None)
+            try:
+                lines_q.put_nowait(None)
+            except queue.Full:
+                try:
+                    lines_q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    lines_q.put_nowait(None)
+                except queue.Full:
+                    pass
 
     def _read_stderr() -> None:
         assert cp and cp.proc.stderr
@@ -143,7 +163,7 @@ def run_codex_app_server_turn(
             for raw in iter(cp.proc.stderr.readline, b""):
                 txt = raw.decode("utf-8", errors="replace").rstrip("\r\n")
                 tracker.mark_output()
-                stderr_buf.append(txt)
+                stderr_buf.append(txt[:4096])
                 _log("ERR", txt)
         except Exception:
             pass
@@ -251,6 +271,8 @@ def run_codex_app_server_turn(
                 return msg
         return None
 
+    cleanup_verified = True
+    early_res: dict[str, Any] | None = None
     try:
         root_tag = hashlib.sha256(str(store.path).encode("utf-8")).hexdigest()[:8]
         unit_hint = f"summon-{root_tag}-a{int(attempt_id)}-{os.urandom(4).hex()}.scope"
@@ -265,9 +287,10 @@ def run_codex_app_server_turn(
             )
             claimed = cur.rowcount == 1
         if not claimed:
-            return {"ok": False, "attempt_id": attempt_id, "error_kind": "launch_aborted_by_reconcile",
-                    "summary": "attempt reconciled before spawn registration completed", "log_path": str(log_path),
-                    "served_model": None, "served_vendor": None, "proof": "absent", "rate_limits": observed_rates}
+            early_res = {"ok": False, "attempt_id": attempt_id, "error_kind": "launch_aborted_by_reconcile",
+                         "summary": "attempt reconciled before spawn registration completed", "log_path": str(log_path),
+                         "served_model": None, "served_vendor": None, "proof": "absent", "rate_limits": observed_rates}
+            raise StopIteration
 
         threading.Thread(target=_read_stdout, daemon=True).start()
         threading.Thread(target=_read_stderr, daemon=True).start()
@@ -278,9 +301,10 @@ def run_codex_app_server_turn(
         init_resp = _wait_rpc(next_id, 15.0)
         next_id += 1
         if not init_resp or "error" in init_resp:
-            return {"ok": False, "attempt_id": attempt_id, "error_kind": "provider_error",
-                    "summary": "codex app-server initialize failed", "log_path": str(log_path),
-                    "served_model": None, "served_vendor": None, "proof": "absent"}
+            early_res = {"ok": False, "attempt_id": attempt_id, "error_kind": "provider_error",
+                         "summary": "codex app-server initialize failed", "log_path": str(log_path),
+                         "served_model": None, "served_vendor": None, "proof": "absent"}
+            raise StopIteration
         _send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
 
         sandbox = "read-only" if req.permission == "read-only" else "workspace-write"
@@ -297,33 +321,37 @@ def run_codex_app_server_turn(
         next_id += 1
         if not t_resp or "error" in t_resp or not isinstance(t_resp.get("result"), dict):
             emsg = str((t_resp or {}).get("error") or f"{method} failed")
-            return {"ok": False, "attempt_id": attempt_id, "error_kind": "provider_error",
-                    "summary": truncate_summary(emsg), "log_path": str(log_path),
-                    "served_model": None, "served_vendor": None, "proof": "absent"}
+            early_res = {"ok": False, "attempt_id": attempt_id, "error_kind": "provider_error",
+                         "summary": truncate_summary(emsg), "log_path": str(log_path),
+                         "served_model": None, "served_vendor": None, "proof": "absent"}
+            raise StopIteration
         res_obj = t_resp["result"]
         thread_obj = res_obj.get("thread") if isinstance(res_obj.get("thread"), dict) else res_obj
         thread_id = str(thread_obj.get("id") or thread_obj.get("threadId") or "") or None
         if req.resume_ref and thread_id != req.resume_ref:
-            return {"ok": False, "attempt_id": attempt_id, "error_kind": "resume_session_mismatch",
-                    "summary": f"resume mismatch: asked={req.resume_ref!r} got={thread_id!r}",
-                    "log_path": str(log_path), "served_model": None, "served_vendor": None, "proof": "absent"}
+            early_res = {"ok": False, "attempt_id": attempt_id, "error_kind": "resume_session_mismatch",
+                         "summary": f"resume mismatch: asked={req.resume_ref!r} got={thread_id!r}",
+                         "log_path": str(log_path), "served_model": None, "served_vendor": None, "proof": "absent"}
+            raise StopIteration
         if isinstance(res_obj.get("model"), str):
             thread_default_model = res_obj["model"]
         if exact_model and req.model and thread_default_model and thread_default_model != req.model:
-            return {"ok": False, "attempt_id": attempt_id, "error_kind": "first_event_model_mismatch",
-                    "summary": f"first-event model mismatch: asked={req.model!r} got={thread_default_model!r}",
-                    "log_path": str(log_path), "served_model": thread_default_model,
-                    "served_vendor": canonical_vendor(thread_default_model), "proof": "inferred",
-                    "session_id": thread_id, "rate_limits": observed_rates}
+            early_res = {"ok": False, "attempt_id": attempt_id, "error_kind": "first_event_model_mismatch",
+                         "summary": f"first-event model mismatch: asked={req.model!r} got={thread_default_model!r}",
+                         "log_path": str(log_path), "served_model": thread_default_model,
+                         "served_vendor": canonical_vendor(thread_default_model), "proof": "inferred",
+                         "session_id": thread_id, "rate_limits": observed_rates}
+            raise StopIteration
 
         if thread_id and not req.resume_ref:
             if acquire_lease(store, f"session:codex:{thread_id}", attempt_id) is None:
-                return {"ok": False, "attempt_id": attempt_id, "error_kind": "session_busy",
-                        "summary": f"session codex:{thread_id} locked by another attempt",
-                        "log_path": str(log_path), "served_model": thread_default_model,
-                        "served_vendor": canonical_vendor(thread_default_model),
-                        "proof": "inferred" if thread_default_model else "absent",
-                        "rate_limits": observed_rates}
+                early_res = {"ok": False, "attempt_id": attempt_id, "error_kind": "session_busy",
+                             "summary": f"session codex:{thread_id} locked by another attempt",
+                             "log_path": str(log_path), "served_model": thread_default_model,
+                             "served_vendor": canonical_vendor(thread_default_model),
+                             "proof": "inferred" if thread_default_model else "absent",
+                             "rate_limits": observed_rates}
+                raise StopIteration
         store.update_attempt_live(
             attempt_id, phase="thinking", last_event_at=now_ms(), resume_ref=thread_id,
             served=thread_default_model, proof="inferred" if thread_default_model else None,
@@ -350,6 +378,7 @@ def run_codex_app_server_turn(
                 ev_tid_started = str(t_obj.get("id") or params.get("turnId") or "") or None
                 if ev_tid_started != active_turn_id:
                     return
+                tracker.mark_progress()
                 store.update_attempt_live(attempt_id, phase="thinking", last_event_at=now_ms())
                 return
             ev_turn = params.get("turnId") or (params.get("turn", {}).get("id") if isinstance(params.get("turn"), dict) else None)
@@ -357,12 +386,14 @@ def run_codex_app_server_turn(
                 return
 
             if method == "item/started":
+                tracker.mark_progress()
                 it = params.get("item") if isinstance(params.get("item"), dict) else {}
                 tname = str(it.get("type") or "tool")
                 if tname not in ("agentMessage", "agent_message", "reasoning"):
                     tracker.mark_tool_start(tname, tool_id=str(it.get("id") or "") or None)
                     store.update_attempt_live(attempt_id, phase="tool", tool=tracker.open_tool, last_event_at=now_ms())
             elif method == "item/completed":
+                tracker.mark_progress()
                 it = params.get("item") if isinstance(params.get("item"), dict) else {}
                 itype = str(it.get("type") or "")
                 iid = str(it.get("id") or "")
@@ -373,15 +404,35 @@ def run_codex_app_server_turn(
                     if iid not in item_order:
                         item_order.append(iid)
                     txt_val = it["text"]
-                    if retained_bytes < MAX_RETAINED_BYTES:
-                        keep = txt_val[: MAX_RETAINED_BYTES - retained_bytes]
-                        retained_bytes += len(keep.encode("utf-8", errors="replace"))
+                    sz = len(txt_val.encode("utf-8", errors="replace"))
+                    # Evict oldest retained items so the final agentMessage is always preserved.
+                    while item_order and retained_bytes + sz > MAX_RETAINED_BYTES and item_order[0] != iid:
+                        old_id = item_order.pop(0)
+                        old_c = item_completed.pop(old_id, None)
+                        if old_c is not None:
+                            retained_bytes = max(0, retained_bytes - len(old_c.encode("utf-8", errors="replace")))
+                        old_ds = item_deltas.pop(old_id, None)
+                        if old_ds:
+                            retained_bytes = max(0, retained_bytes - sum(len(s.encode("utf-8", errors="replace")) for s in old_ds))
+                    prev_c = item_completed.pop(iid, None)
+                    if prev_c is not None:
+                        retained_bytes = max(0, retained_bytes - len(prev_c.encode("utf-8", errors="replace")))
+                    prev_ds = item_deltas.pop(iid, None)
+                    if prev_ds:
+                        retained_bytes = max(0, retained_bytes - sum(len(s.encode("utf-8", errors="replace")) for s in prev_ds))
+                    if sz <= MAX_RETAINED_BYTES:
+                        item_completed[iid] = txt_val
+                        retained_bytes += sz
+                    else:
+                        keep = txt_val[-MAX_RETAINED_BYTES:]
                         item_completed[iid] = keep
+                        retained_bytes += len(keep.encode("utf-8", errors="replace"))
                 elif itype != "reasoning":
                     tracker.mark_tool_end(tool_id=iid or None, name=itype or None)
                     store.update_attempt_live(attempt_id, phase="tool" if tracker.open_tools else "thinking",
                                               tool=tracker.open_tool, last_event_at=now_ms())
             elif method == "item/agentMessage/delta" and isinstance(params.get("delta"), str):
+                tracker.mark_progress()
                 iid = str(params.get("itemId") or params.get("item_id") or "_delta_default")
                 if iid not in item_order:
                     item_order.append(iid)
@@ -393,6 +444,7 @@ def run_codex_app_server_turn(
             elif method == "thread/tokenUsage/updated" and isinstance(params.get("tokenUsage"), dict):
                 usage = params["tokenUsage"]
             elif method == "turn/completed":
+                tracker.mark_progress()
                 t_obj = params.get("turn") if isinstance(params.get("turn"), dict) else params
                 status = str(t_obj.get("status") or "").strip().lower()
                 if isinstance(t_obj.get("model"), str):
@@ -490,6 +542,7 @@ def run_codex_app_server_turn(
                         error_kind = "provider_error"
                         break
                     turn_started_ack = True
+                    tracker.mark_progress()
                     if isinstance(t_obj.get("model"), str):
                         turn_served_model = t_obj["model"]
                         if exact_model and req.model and turn_served_model != req.model:
@@ -537,6 +590,8 @@ def run_codex_app_server_turn(
         for cid in list(pending_steer.values()):
             _refuse_and_forward_steer(cid, "turn ended before steer reply; forwarded to next-turn mail")
         pending_steer.clear()
+    except StopIteration:
+        pass
     except Exception as exc:
         error_kind = "spawn_failed"
         err_msg = str(exc)[:180]
@@ -549,14 +604,25 @@ def run_codex_app_server_turn(
             _refuse_and_forward_steer(cid, "turn ended before steer reply; forwarded to next-turn mail")
         pending_steer.clear()
         if cp is not None:
-            stop_tree(cp, grace_s=1.0)
+            cleanup_verified = bool(stop_tree(cp, grace_s=1.0))
             close_job(cp)
+            cp = None
         try:
             log_fh.close()
         except OSError:
             pass
         store.expire_attempt_controls(attempt_id, forward_steers_to_mail=True)
 
+    if early_res is not None:
+        early_res["cleanup_verified"] = cleanup_verified
+        if not cleanup_verified:
+            early_res["ok"] = False
+            early_res["error_kind"] = early_res.get("error_kind") or "cleanup_unverified"
+        return early_res
+    if not cleanup_verified:
+        ok = False
+        error_kind = error_kind or "cleanup_unverified"
+        err_msg = err_msg or "process tree termination unverified; leases pinned indeterminate"
     joined = [item_completed[i] if i in item_completed else "".join(item_deltas.get(i, [])) for i in item_order]
     full_text = "\n".join(s for s in joined if s).strip() or err_msg or "\n".join(list(stderr_buf)[-5:])
     exit_code = 0 if ok else 1
@@ -568,5 +634,5 @@ def run_codex_app_server_turn(
         "full_text": full_text, "served_model": final_model,
         "served_vendor": canonical_vendor(final_model), "proof": final_proof,
         "usage": usage, "log_path": str(log_path), "session_id": thread_id, "effort_served": effort_served,
-        "rate_limits": observed_rates,
+        "rate_limits": observed_rates, "cleanup_verified": cleanup_verified,
     }

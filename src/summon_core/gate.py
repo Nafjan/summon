@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
 
-from summon_core.lease import acquire_lease, release_leases
-from summon_core.proc import run_flags
+from summon_core.lease import FAR_FUTURE_MS
+from summon_core.proc import birth_token_pid, is_process_alive, process_birth_token, run_flags
 from summon_core.store import (
     Store,
     canonical_json,
@@ -137,6 +138,59 @@ def verify_independence(
     return True, f"independent ({maker['vendor']} != {reader['vendor']})"
 
 
+def _ref_contains(repo_cwd: Path, ref_name: str, target_sha: str) -> bool:
+    cur = _git(["rev-parse", ref_name], repo_cwd, check=False).stdout.strip()
+    if not cur:
+        return False
+    if cur == target_sha:
+        return True
+    return _git(["merge-base", "--is-ancestor", target_sha, cur], repo_cwd, check=False).returncode == 0
+
+
+def reconcile_merge_claim(store: Store, task_id: int, repo_cwd: Path) -> str | None:
+    """Reconcile a stranded merge:<task_id> claim against the actual Git ref once merger exits."""
+    merge_res = f"merge:{int(task_id)}"
+    lease_row = store.query_one("SELECT holder, fence FROM lease WHERE resource = ?", (merge_res,))
+    if lease_row is None:
+        return None
+    ev = store.query_one(
+        "SELECT data_json FROM event WHERE task = ? AND kind = 'merge.claim' ORDER BY seq DESC LIMIT 1",
+        (int(task_id),),
+    )
+    if not ev:
+        return "active"
+    try:
+        meta = json.loads(ev["data_json"])
+    except ValueError:
+        return "active"
+    sup = meta.get("supervisor")
+    spid = birth_token_pid(sup)
+    if spid and is_process_alive(spid, sup):
+        return "active"
+    ref_name = meta.get("ref_name")
+    new_sha = meta.get("new_sha")
+    target_branch = meta.get("target_branch") or "target"
+    if not ref_name or not new_sha:
+        return "active"
+    landed = _ref_contains(repo_cwd, str(ref_name), str(new_sha))
+    with store.tx() as conn:
+        if landed:
+            conn.execute(
+                "UPDATE task SET state = 'done', head = ?, reason = ? WHERE id = ?",
+                (str(new_sha), f"merged into {target_branch}", int(task_id)),
+            )
+            store.append_event(
+                "task.state",
+                {"state": "done", "head": str(new_sha), "reason": f"merged into {target_branch}"},
+                task_id=int(task_id), conn=conn,
+            )
+            store.append_event("merge.reconciled", {"outcome": "committed", "head": str(new_sha)}, task_id=int(task_id), conn=conn)
+        else:
+            store.append_event("merge.reconciled", {"outcome": "rolled_back", "head": str(new_sha)}, task_id=int(task_id), conn=conn)
+        conn.execute("DELETE FROM lease WHERE resource = ?", (merge_res,))
+    return "committed" if landed else "rolled_back"
+
+
 def merge_gate(
     store: Store,
     task_id: int,
@@ -149,6 +203,9 @@ def merge_gate(
     check_argv: list[str] | None = None,
 ) -> dict[str, Any]:
     """Prospective merge in detached tree + exact-head/review checks + atomic update-ref."""
+    mc_state = reconcile_merge_claim(store, task_id, repo_cwd)
+    if mc_state == "active":
+        return {"ok": False, "reason": "merge already in progress for this task"}
     task = store.get_task(task_id)
     if not task:
         return {"ok": False, "reason": f"task {task_id} not found"}
@@ -215,7 +272,7 @@ def merge_gate(
         anc = _git(["merge-base", "--is-ancestor", old_target, new_sha], repo_cwd, check=False)
         if anc.returncode != 0:
             return {"ok": False, "reason": "non-fast-forward target update rejected"}
-        # Short tx 1: revalidate state, head, latest attempt, receipt & ruling_rev and claim merge:<task_id>
+        # Short tx 1: revalidate state, head, latest attempt, receipt & ruling_rev and pin merge:<task_id> until ref outcome is known
         merge_res = f"merge:{int(task_id)}"
         merge_fence: int | None = None
         merge_released = False
@@ -238,16 +295,29 @@ def merge_gate(
                     or int(cur_rec["ruling_rev"] or 0) != int(tr["ruling_rev"] or 0)):
                 return {"ok": False, "reason": "latest head_green receipt changed or failed during prospective merge"}
             existing_mc = conn.execute(
-                "SELECT holder FROM lease WHERE resource = ? AND (indeterminate = 1 OR expires > ?)",
-                (merge_res, now_ms()),
+                "SELECT holder FROM lease WHERE resource = ?",
+                (merge_res,),
             ).fetchone()
             if existing_mc is not None:
                 return {"ok": False, "reason": "merge already in progress for this task"}
-            merge_fence = acquire_lease(store, merge_res, int(receipt["attempt"]), ttl_ms=30_000, conn=conn)
-            if merge_fence is None:
-                return {"ok": False, "reason": "could not acquire merge claim"}
+            merge_sup = process_birth_token(os.getpid())
+            merge_fence = store.next_fence(
+                "merge.claim",
+                {
+                    "resource": merge_res, "attempt": int(receipt["attempt"]),
+                    "ref_name": ref_name, "target_branch": target_branch,
+                    "old_target": old_target, "new_sha": new_sha,
+                    "receipt_id": int(receipt["id"]), "ruling_rev": int(receipt["ruling_rev"] or 0),
+                    "supervisor": merge_sup,
+                },
+                task_id=int(task_id), conn=conn,
+            )
+            conn.execute(
+                "INSERT INTO lease(resource, holder, fence, expires, indeterminate) VALUES (?, ?, ?, ?, 1)",
+                (merge_res, int(receipt["attempt"]), merge_fence, FAR_FUTURE_MS),
+            )
         try:
-            # Perform Git ref update OUTSIDE BEGIN IMMEDIATE while merge:<task_id> claim blocks conflicting rulings/cancels
+            # Perform Git ref update OUTSIDE BEGIN IMMEDIATE while pinned merge:<task_id> claim blocks rulings/cancels
             if checked == target_branch:
                 if git_head(repo_cwd) != old_target:
                     return {"ok": False, "reason": "target branch moved before fast-forward"}
@@ -258,17 +328,24 @@ def merge_gate(
                 upd = _git(["update-ref", ref_name, new_sha, old_target], repo_cwd, check=False)
                 if upd.returncode != 0:
                     return {"ok": False, "reason": f"atomic update-ref failed (target moved): {upd.stderr.strip()}"}
-            # Short tx 2: record merged completion and atomically release merge claim
+            # Short tx 2: record merged completion and atomically release exact pinned claim
             with store.tx() as conn:
                 conn.execute("UPDATE task SET state = 'done', head = ?, reason = ? WHERE id = ?",
                              (new_sha, f"merged into {target_branch}", int(task_id)))
                 store.append_event("task.state", {"state": "done", "head": new_sha, "reason": f"merged into {target_branch}"},
                                    task_id=int(task_id), conn=conn)
-                release_leases(store, int(receipt["attempt"]), resource=merge_res, fence=merge_fence, conn=conn)
+                conn.execute("DELETE FROM lease WHERE resource = ? AND fence = ?", (merge_res, merge_fence))
                 merge_released = True
         finally:
             if not merge_released and merge_fence is not None:
-                release_leases(store, int(receipt["attempt"]), resource=merge_res, fence=merge_fence)
+                landed = _ref_contains(repo_cwd, ref_name, new_sha)
+                with store.tx() as conn:
+                    if landed:
+                        conn.execute("UPDATE task SET state = 'done', head = ?, reason = ? WHERE id = ?",
+                                     (new_sha, f"merged into {target_branch}", int(task_id)))
+                        store.append_event("task.state", {"state": "done", "head": new_sha, "reason": f"merged into {target_branch}"},
+                                           task_id=int(task_id), conn=conn)
+                    conn.execute("DELETE FROM lease WHERE resource = ? AND fence = ?", (merge_res, merge_fence))
     finally:
         remove_worktree(repo_cwd, wt_path, force=True)
 

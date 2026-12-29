@@ -11,6 +11,7 @@ class LivenessTracker:
     startup_timeout_s: float = 120.0
     soft_silence_s: float = 300.0
     silence_timeout_s: float = 900.0
+    progress_timeout_s: float | None = None
     tool_timeout_s: float = 900.0
     wall_timeout_s: float = 1800.0
     started_at: float = field(default_factory=time.monotonic)
@@ -26,9 +27,15 @@ class LivenessTracker:
         return min(self.open_tools.items(), key=lambda kv: kv[1])[0]
 
     def mark_output(self, now: float | None = None) -> None:
+        """Record raw transport activity (clears startup_timeout; does NOT reset progress_timeout)."""
         t = time.monotonic() if now is None else now
         self.last_output_at = t
+
+    def mark_progress(self, now: float | None = None) -> None:
+        """Record meaningful semantic progress (resets both transport silence and progress timeouts)."""
+        t = time.monotonic() if now is None else now
         self.last_event_at = t
+        self.last_output_at = t
 
     def mark_tool_start(self, name: str, now: float | None = None, *, tool_id: str | None = None) -> str:
         t = time.monotonic() if now is None else now
@@ -80,4 +87,8 @@ class LivenessTracker:
             return None
         if self.silence_timeout_s > 0 and (t - self.last_output_at) >= self.silence_timeout_s:
             return "silence_timeout"
+        eff_progress = self.progress_timeout_s if self.progress_timeout_s is not None else self.silence_timeout_s
+        prog_ref = self.last_event_at if self.last_event_at is not None else self.started_at
+        if eff_progress > 0 and (t - prog_ref) >= eff_progress:
+            return "progress_timeout"
         return None

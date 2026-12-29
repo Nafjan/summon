@@ -64,7 +64,7 @@ def test_claude_stream_json_env_scrub_exit0_lie_and_rate_limits(monkeypatch: pyt
     assert parsed.credential_expires_at_ms is not None
 
 
-def test_codex_agy_opencode_kimi_resume_and_flags() -> None:
+def test_codex_agy_opencode_kimi_resume_and_flags(monkeypatch: pytest.MonkeyPatch) -> None:
     codex = CodexAdapter()
     c_res = codex.build_command(TurnRequest(prompt="go", cwd=".", model="gpt-6.3-astra", effort="low", resume_ref="th-1"))
     assert "exec" in c_res.argv and "resume" in c_res.argv and "th-1" in c_res.argv
@@ -82,6 +82,7 @@ def test_codex_agy_opencode_kimi_resume_and_flags() -> None:
     assert json.loads(a_cmd.stdin_text)["event"] == "user"
     assert agy.parse_output(json.dumps({"conversation_id": "conv-1", "model": "gemini-4-neon-high", "result": "ok"}), "", 0).session_id == "conv-1"
 
+    monkeypatch.setattr("summon_adapters.opencode._standalone", lambda _exe: False)
     oc = OpenCodeAdapter()
     oc_cmd = oc.build_command(TurnRequest(prompt="go", cwd=".", model="p/m", effort="high", resume_ref="ses-1"))
     assert "-s" in oc_cmd.argv and "ses-1" in oc_cmd.argv and "--model" in oc_cmd.argv and "--variant" in oc_cmd.argv

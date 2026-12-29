@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections import deque
 import hashlib
 import json
 import os
 import queue
+import sys
 import threading
 import time
 from pathlib import Path
@@ -24,10 +26,27 @@ from summon_core.lease import FAR_FUTURE_MS, acquire_lease, release_leases
 from summon_core.live_codex import run_codex_app_server_turn
 from summon_core.liveness import LivenessTracker
 from summon_core.proc import (
-    birth_token_pid, close_job, is_process_alive, kill_pid_tree, process_birth_token, spawn_contained, stop_tree,
-    verify_descendants_dead,
+    birth_token_pid, close_job, is_process_alive, kill_pid_tree, process_birth_token, spawn_contained,
+    stop_scope_unit, stop_tree, verify_descendants_dead,
 )
 from summon_core.store import Store, canonical_json, now_ms
+
+
+def _reconcile_attempt_tree_dead(r: Any) -> bool:
+    if not r["pid"] and not r["scope_unit"]:
+        return r["launch_state"] != "spawning"
+    if not r["pid"]:
+        return False
+    if not r["birth"]:
+        return False
+    if is_process_alive(r["pid"], r["birth"]):
+        return bool(
+            kill_pid_tree(r["pid"], r["birth"], scope_unit=r["scope_unit"])
+            if r["scope_unit"] else kill_pid_tree(r["pid"], r["birth"])
+        )
+    if r["scope_unit"] and sys.platform == "linux":
+        return bool(stop_scope_unit(r["scope_unit"]))
+    return bool(verify_descendants_dead(r["pid"], r["birth"], scope_unit=r["scope_unit"]))
 
 
 def reconcile_running_attempts(store: Store) -> list[int]:
@@ -45,19 +64,7 @@ def reconcile_running_attempts(store: Store) -> list[int]:
             spid = birth_token_pid(r["supervisor"])
             if spid and is_process_alive(spid, r["supervisor"]):
                 continue
-        if not r["pid"]:
-            tree_dead = (r["launch_state"] != "spawning") and (not r["scope_unit"])
-        elif not r["birth"]:
-            tree_dead = False
-        elif is_process_alive(r["pid"], r["birth"]):
-            # Supervisor is dead -> kill surviving orphaned child tree before marking uncertain
-            tree_dead = bool(
-                kill_pid_tree(r["pid"], r["birth"], scope_unit=r["scope_unit"])
-                if r["scope_unit"] else kill_pid_tree(r["pid"], r["birth"])
-            )
-        else:
-            tree_dead = bool(verify_descendants_dead(r["pid"], r["birth"], scope_unit=r["scope_unit"]))
-        dead_rows.append((r, tree_dead))
+        dead_rows.append((r, _reconcile_attempt_tree_dead(r)))
 
     fin_rows = store.query(
         """SELECT t.id AS task, a.id, a.account, a.pid, a.birth, a.supervisor, a.scope_unit, a.launch_state, t.spec_json
@@ -70,7 +77,7 @@ def reconcile_running_attempts(store: Store) -> list[int]:
         spid = birth_token_pid(r["supervisor"])
         sup_alive = bool(spid and is_process_alive(spid, r["supervisor"]))
         if not sup_alive:
-            dead_fin.append(r)
+            dead_fin.append((r, _reconcile_attempt_tree_dead(r)))
 
     if not dead_rows and not dead_fin:
         return []
@@ -108,10 +115,13 @@ def reconcile_running_attempts(store: Store) -> list[int]:
             )
             store.append_event("attempt.reconciled_unknown", {"attempt_id": int(r["id"])}, task_id=int(r["task"]), conn=conn)
             marked.append(int(r["task"]))
-        for r in dead_fin:
+        for r, tree_dead in dead_fin:
             spec = json.loads(r["spec_json"])
-            if spec.get("side_effects"):
+            if spec.get("side_effects") or not tree_dead:
                 conn.execute("UPDATE lease SET indeterminate = 1, expires = ? WHERE holder = ?", (FAR_FUTURE_MS, r["id"]))
+                if not tree_dead:
+                    store.append_event("lease.indeterminate", {"attempt": int(r["id"]), "phase": "finalizing"},
+                                       task_id=int(r["task"]), conn=conn)
             else:
                 conn.execute("DELETE FROM lease WHERE holder = ? AND indeterminate = 0", (r["id"],))
             conn.execute(
@@ -136,14 +146,87 @@ def _effective_steer_mode(adapter: Any, cmd: Any, *, resumable: bool, resume_ref
 
 
 MAX_RETAINED_BYTES = 16 * 1024 * 1024
+MAX_HEAD_BYTES = 1 * 1024 * 1024
+MAX_TAIL_BYTES = 15 * 1024 * 1024
+MAX_LINE_BYTES = 2 * 1024 * 1024
+MAX_LINE_QUEUE = 4096
+
+
+class _BoundedStreamCapture:
+    """Keep a bounded head + newline-aligned rolling tail so terminal JSON results survive >16 MiB turns."""
+
+    def __init__(self, head_cap: int = MAX_HEAD_BYTES, tail_cap: int = MAX_TAIL_BYTES) -> None:
+        self._head_cap = head_cap
+        self._tail_cap = tail_cap
+        self._head: list[bytes] = []
+        self._head_len = 0
+        self._tail: deque[bytes] = deque()
+        self._tail_len = 0
+        self._truncated = False
+
+    def append(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        if self._head_len < self._head_cap:
+            take = min(len(chunk), self._head_cap - self._head_len)
+            self._head.append(chunk[:take])
+            self._head_len += take
+            chunk = chunk[take:]
+        if not chunk:
+            return
+        if len(chunk) >= self._tail_cap:
+            self._tail.clear()
+            self._tail.append(chunk[-self._tail_cap:])
+            self._tail_len = self._tail_cap
+            self._truncated = True
+            return
+        self._tail.append(chunk)
+        self._tail_len += len(chunk)
+        while self._tail_len > self._tail_cap and self._tail:
+            self._truncated = True
+            excess = self._tail_len - self._tail_cap
+            first = self._tail[0]
+            if len(first) <= excess:
+                self._tail.popleft()
+                self._tail_len -= len(first)
+            else:
+                self._tail[0] = first[excess:]
+                self._tail_len -= excess
+
+    def getvalue(self) -> bytes:
+        head_b = b"".join(self._head)
+        if not self._tail:
+            return head_b
+        tail_b = b"".join(self._tail)
+        if self._truncated:
+            nl = tail_b.find(b"\n")
+            if nl != -1 and nl + 1 < len(tail_b):
+                tail_b = tail_b[nl + 1:]
+            return head_b + (b"\n" if head_b and not head_b.endswith(b"\n") else b"") + tail_b
+        return head_b + tail_b
+
+
+def _put_bounded(q: queue.Queue[str], item: str) -> None:
+    try:
+        q.put_nowait(item)
+    except queue.Full:
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            q.put_nowait(item)
+        except queue.Full:
+            pass
 
 
 def _drain_stream(
-    pipe, chunks: list[bytes], tracker: LivenessTracker,
+    pipe, chunks: list[bytes] | _BoundedStreamCapture, tracker: LivenessTracker,
     log_fh, log_lock: threading.Lock, line_q: queue.Queue[str] | None = None,
     eof_event: threading.Event | None = None,
 ) -> None:
     buf = b""
+    skip_long_line = False
     retained = 0
     try:
         while True:
@@ -153,7 +236,9 @@ def _drain_stream(
                     eof_event.set()
                 break
             tracker.mark_output()
-            if retained < MAX_RETAINED_BYTES:
+            if isinstance(chunks, _BoundedStreamCapture):
+                chunks.append(chunk)
+            elif retained < MAX_RETAINED_BYTES:
                 keep = chunk[: MAX_RETAINED_BYTES - retained]
                 chunks.append(keep)
                 retained += len(keep)
@@ -161,12 +246,32 @@ def _drain_stream(
                 log_fh.write(chunk.replace(b"\r\n", b"\n"))
                 log_fh.flush()
             if line_q is not None:
-                buf += chunk
-                while b"\n" in buf:
-                    raw_ln, buf = buf.split(b"\n", 1)
-                    line_q.put(raw_ln.decode("utf-8", errors="replace").rstrip("\r"))
-        if line_q is not None and buf.strip():
-            line_q.put(buf.decode("utf-8", errors="replace").rstrip("\r"))
+                data = chunk
+                while data:
+                    if skip_long_line:
+                        nl = data.find(b"\n")
+                        if nl == -1:
+                            data = b""
+                            break
+                        data = data[nl + 1:]
+                        skip_long_line = False
+                        continue
+                    nl = data.find(b"\n")
+                    if nl == -1:
+                        if len(buf) + len(data) > MAX_LINE_BYTES:
+                            buf = b""
+                            skip_long_line = True
+                            data = b""
+                        else:
+                            buf += data
+                            data = b""
+                    else:
+                        raw_ln = buf + data[:nl]
+                        buf = b""
+                        data = data[nl + 1:]
+                        _put_bounded(line_q, raw_ln.decode("utf-8", errors="replace").rstrip("\r"))
+        if line_q is not None and not skip_long_line and buf.strip():
+            _put_bounded(line_q, buf.decode("utf-8", errors="replace").rstrip("\r"))
     except Exception:
         pass
     finally:
@@ -239,7 +344,9 @@ def _finalize_attempt(
             """UPDATE attempt SET served = ?, vendor = ?, proof = ?, ended = ?, error = ?,
                result_json = ?, resume_ref = COALESCE(?, resume_ref),
                effort_served = COALESCE(?, effort_served), phase = ?, tool = NULL,
-               error_sig = COALESCE(?, error_sig), cli_version = COALESCE(?, cli_version) WHERE id = ?""",
+               error_sig = COALESCE(?, error_sig), cli_version = COALESCE(?, cli_version),
+               launch_state = CASE WHEN launch_state = 'spawning' THEN 'failed' ELSE launch_state END
+               WHERE id = ?""",
             (
                 served_model, served_vendor, proof, now_ms(), error_kind,
                 canonical_json({"summary": summary[:1000], "exit_code": exit_code, "usage": usage}),
@@ -266,6 +373,20 @@ def _fail_early(store: Store, task_id: int, attempt_id: int | None, error_kind: 
         release_leases(store, int(attempt_id))
     return {"ok": False, "attempt_id": attempt_id, "error_kind": error_kind, "summary": summary,
             "served_model": None, "served_vendor": None, "proof": "absent"}
+
+
+def _pin_attempt_leases_indeterminate(store: Store, task_id: int, attempt_id: int, reason: str) -> None:
+    with store.tx() as conn:
+        cur = conn.execute(
+            "UPDATE lease SET indeterminate = 1, expires = ? WHERE holder = ?",
+            (FAR_FUTURE_MS, int(attempt_id)),
+        )
+        if cur.rowcount > 0:
+            store.append_event(
+                "lease.indeterminate",
+                {"attempt": int(attempt_id), "reason": reason},
+                task_id=int(task_id), conn=conn,
+            )
 
 
 def _release_non_worktree_leases(store: Store, attempt_id: int, *, release_worktree: bool, wt_resource: str | None) -> None:
@@ -356,12 +477,14 @@ def run_attempt(
 
     log_path = logs_dir / f"attempt-{attempt_id}.log"
     if cmd.transport == "codex_app_server":
+        codex_cleanup_ok = False
         try:
             res = run_codex_app_server_turn(
                 store, task_id, int(attempt_id), cmd, req, cwd, log_path, cmd.env,
                 wall_timeout_s=wall_timeout_s, silence_timeout_s=silence_timeout_s,
                 memory_limit_mb=memory_limit_mb, exact_model=(exact_model or verify_model_on_first_event),
             )
+            codex_cleanup_ok = bool(res.get("cleanup_verified", True))
             _finalize_attempt(
                 store, task_id, int(attempt_id), account["alias"],
                 ok=res["ok"], served_model=res.get("served_model"), served_vendor=res.get("served_vendor"),
@@ -373,7 +496,10 @@ def run_attempt(
             )
             return {**res, "steer_mode": steer_mode}
         finally:
-            _release_non_worktree_leases(store, int(attempt_id), release_worktree=release_worktree_lease, wt_resource=wt_resource)
+            if not codex_cleanup_ok:
+                _pin_attempt_leases_indeterminate(store, task_id, int(attempt_id), "codex stop_tree unverified")
+            else:
+                _release_non_worktree_leases(store, int(attempt_id), release_worktree=release_worktree_lease, wt_resource=wt_resource)
 
     env = dict(os.environ)
     env.update(cmd.env)
@@ -391,9 +517,9 @@ def run_attempt(
     graceful_stop: str | None = None
     interrupt_deadline: float | None = None
     abort_summary: str | None = None
-    out_chunks: list[bytes] = []
-    err_chunks: list[bytes] = []
-    line_q: queue.Queue[str] = queue.Queue()
+    out_chunks = _BoundedStreamCapture()
+    err_chunks = _BoundedStreamCapture()
+    line_q: queue.Queue[str] = queue.Queue(maxsize=MAX_LINE_QUEUE)
     log_lock = threading.Lock()
     live_session_id: str | None = canon_sid
     session_locked = bool(canon_sid)
@@ -406,6 +532,31 @@ def run_attempt(
     observed_cred_exp: int | None = None
     check_first_model = exact_model or verify_model_on_first_event
     exit_code = -1
+    cleanup_verified = True
+    has_structured_events = callable(getattr(adapter, "parse_event", None))
+
+    def _flush_acks() -> None:
+        while True:
+            try:
+                _cid, _st, _rsn = ack_q.get_nowait()
+            except queue.Empty:
+                return
+            meta = inflight_steers.pop(_cid, None)
+            if _st == "refused":
+                with store.tx() as conn:
+                    ts_a = now_ms()
+                    conn.execute(
+                        "UPDATE control SET status = 'refused', reason = ?, handled = ? WHERE id = ?",
+                        ((_rsn or "stdin write failed")[:200], ts_a, int(_cid)),
+                    )
+                    if meta and str(meta[1] or "").strip():
+                        conn.execute(
+                            "INSERT INTO message(sender, recipient, body, sent) VALUES (?, ?, ?, ?)",
+                            (str(meta[0] or "operator"), int(task_id), str(meta[1]).strip()[:500], ts_a),
+                        )
+                    store.append_event("control.handled", {"control_id": int(_cid), "status": "refused"}, task_id=int(task_id), conn=conn)
+            else:
+                store.mark_control(_cid, _st, _rsn)
 
     try:
         log_fh = log_path.open("wb")
@@ -423,7 +574,7 @@ def run_attempt(
             )
             claimed = cur.rowcount == 1
         if not claimed:
-            stop_tree(cp, grace_s=1.0)
+            cleanup_verified = bool(stop_tree(cp, grace_s=1.0))
             close_job(cp)
             cp = None
             immediate_abort = "launch_aborted_by_reconcile"
@@ -457,7 +608,11 @@ def run_attempt(
                     return
                 ev = adapter_parse_event(adapter, ln)
                 if ev is None:
+                    if not has_structured_events and ln.strip():
+                        tracker.mark_progress()
                     continue
+                if ev.kind in ("init", "thinking", "text", "tool_start", "tool_end", "result", "control_ack", "error"):
+                    tracker.mark_progress()
                 now_t = time.monotonic()
                 if ev.session_id:
                     if canon_sid and ev.session_id != canon_sid:
@@ -497,32 +652,9 @@ def run_attempt(
                     seen_result = True
                     store.update_attempt_live(int(attempt_id), phase="finishing", tool=None, last_event_at=now_ms(), served=ev.model or first_model_seen)
                     last_db_ts = now_t
-                elif (now_t - last_db_ts) >= 1.0:
+                elif (now_t - last_db_ts) >= 1.0 and ev.kind != "other":
                     last_db_ts = now_t
                     store.update_attempt_live(int(attempt_id), phase="thinking" if ev.kind == "text" else None, last_event_at=now_ms())
-
-        def _flush_acks() -> None:
-            while True:
-                try:
-                    _cid, _st, _rsn = ack_q.get_nowait()
-                except queue.Empty:
-                    return
-                meta = inflight_steers.pop(_cid, None)
-                if _st == "refused":
-                    with store.tx() as conn:
-                        ts_a = now_ms()
-                        conn.execute(
-                            "UPDATE control SET status = 'refused', reason = ?, handled = ? WHERE id = ?",
-                            ((_rsn or "stdin write failed")[:200], ts_a, int(_cid)),
-                        )
-                        if meta and str(meta[1] or "").strip():
-                            conn.execute(
-                                "INSERT INTO message(sender, recipient, body, sent) VALUES (?, ?, ?, ?)",
-                                (str(meta[0] or "operator"), int(task_id), str(meta[1]).strip()[:500], ts_a),
-                            )
-                        store.append_event("control.handled", {"control_id": int(_cid), "status": "refused"}, task_id=int(task_id), conn=conn)
-                else:
-                    store.mark_control(_cid, _st, _rsn)
 
         while cp is not None and cp.proc.poll() is None:
             _flush_acks()
@@ -572,8 +704,12 @@ def run_attempt(
             time.sleep(0.05)
 
         if cp is not None:
-            stop_tree(cp, grace_s=1.0)
+            cleanup_verified = bool(stop_tree(cp, grace_s=1.0))
             close_job(cp)
+            saved_cp = cp
+            cp = None
+        else:
+            saved_cp = None
         if not stdin_eof_sent and t_in is not None:
             write_q.put(None)
             stdin_eof_sent = True
@@ -584,11 +720,11 @@ def run_attempt(
             t_out.join(timeout=5.0)
         if t_err is not None:
             t_err.join(timeout=5.0)
-        if cp is not None:
+        if saved_cp is not None:
             if (t_out is not None and t_out.is_alive()) or not stdout_eof.is_set():
                 try:
-                    if cp.proc.stdout is not None:
-                        cp.proc.stdout.close()
+                    if saved_cp.proc.stdout is not None:
+                        saved_cp.proc.stdout.close()
                 except Exception:
                     pass
                 if immediate_abort is None and graceful_stop is None:
@@ -599,7 +735,7 @@ def run_attempt(
                     _process_events(256)
                     if immediate_abort:
                         break
-            exit_code = int(cp.proc.returncode or 0) if cp.proc.poll() is not None else -1
+            exit_code = int(saved_cp.proc.returncode or 0) if saved_cp.proc.poll() is not None else -1
         else:
             exit_code = -1
     except BaseException as exc:
@@ -627,16 +763,23 @@ def run_attempt(
             if not stdin_eof_sent:
                 write_q.put(None)
             if cp is not None:
-                stop_tree(cp, grace_s=1.0)
+                cleanup_verified = bool(stop_tree(cp, grace_s=1.0)) and cleanup_verified
                 close_job(cp)
+                cp = None
             if log_fh is not None:
                 try:
                     log_fh.close()
                 except OSError:
                     pass
         finally:
-            _release_non_worktree_leases(store, int(attempt_id), release_worktree=release_worktree_lease, wt_resource=wt_resource)
+            if not cleanup_verified:
+                _pin_attempt_leases_indeterminate(store, task_id, int(attempt_id), "stop_tree unverified")
+            else:
+                _release_non_worktree_leases(store, int(attempt_id), release_worktree=release_worktree_lease, wt_resource=wt_resource)
 
+    if not cleanup_verified:
+        immediate_abort = immediate_abort or "cleanup_unverified"
+        abort_summary = abort_summary or "process tree termination unverified; leases pinned indeterminate"
     abort_reason = immediate_abort or graceful_stop
     if abort_reason is not None:
         _finalize_attempt(
@@ -649,10 +792,10 @@ def run_attempt(
         return {"ok": False, "attempt_id": attempt_id, "exit_code": exit_code, "error_kind": abort_reason,
                 "summary": abort_summary or abort_reason, "log_path": str(log_path),
                 "served_model": first_model_seen, "served_vendor": None, "proof": "reported" if first_model_seen else "absent",
-                "session_id": live_session_id, "steer_mode": steer_mode}
+                "session_id": live_session_id, "steer_mode": steer_mode, "cleanup_verified": cleanup_verified}
 
-    stdout_txt = b"".join(out_chunks).decode("utf-8", errors="replace")
-    stderr_txt = b"".join(err_chunks).decode("utf-8", errors="replace")
+    stdout_txt = out_chunks.getvalue().decode("utf-8", errors="replace")
+    stderr_txt = err_chunks.getvalue().decode("utf-8", errors="replace")
     parsed = adapter.parse_output(stdout_txt, stderr_txt, exit_code)
     if canon_sid and parsed.session_id and parsed.session_id != canon_sid:
         _finalize_attempt(

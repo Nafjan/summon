@@ -3,6 +3,8 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from summon_core import proc_darwin, proc_linux
 from summon_core.lease import acquire_lease, reconcile_expired_leases
 from summon_core.proc import verify_descendants_dead
@@ -10,7 +12,11 @@ from summon_core.runner import reconcile_running_attempts
 from summon_core.store import SCHEMA_REV, Store, now_ms
 
 
-def test_wave0_schema_rev4_and_stubs(tmp_path: Path) -> None:
+def test_wave0_schema_rev4_and_stubs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.delenv("DBUS_SESSION_BUS_ADDRESS", raising=False)
+    if hasattr(proc_linux, "_cached"):
+        monkeypatch.setattr(proc_linux, "_cached", None)
     assert SCHEMA_REV == 4
     assert proc_linux.probe() is False
     assert proc_linux.unit_dead("summon-test.scope") is False
