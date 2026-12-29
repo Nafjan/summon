@@ -863,4 +863,57 @@ def test_wave_a5_unresolved_requeue_pre_pid_reconcile_and_repo_bound_merge_claim
         assert st.query_one("SELECT 1 FROM lease WHERE resource = ?", (f"merge:{t_m}",)) is None
 
 
+def test_wave_a6_live_codex_backpressure_preserves_all_completed_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from summon_adapters.base import TurnCommand, TurnRequest
+    from summon_core.live_codex import run_codex_app_server_turn
+
+    srv = tmp_path / "mock_cx_20k.py"
+    srv.write_text(
+        "import json,sys\n"
+        "for raw in sys.stdin:\n"
+        "  msg=json.loads(raw); m=msg.get('method'); rid=msg.get('id')\n"
+        "  if m=='initialize': print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{}}),flush=True)\n"
+        "  elif m=='thread/start': print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'thread':{'id':'th-20k'}}}),flush=True)\n"
+        "  elif m=='turn/start':\n"
+        "    print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'turn':{'id':'turn-20k'}}}),flush=True)\n"
+        "    print(json.dumps({'jsonrpc':'2.0','method':'item/completed','params':{'threadId':'th-20k','turnId':'turn-20k','item':{'id':'a1','type':'agentMessage','text':'FIRST_ANSWER'}}}),flush=True)\n"
+        "    out=sys.stdout\n"
+        "    for i in range(20000):\n"
+        "      out.write('{\"jsonrpc\":\"2.0\",\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"th-20k\",\"turnId\":\"turn-20k\",\"itemId\":\"d1\",\"delta\":\"x\"}}\\n')\n"
+        "    out.flush()\n"
+        "    print(json.dumps({'jsonrpc':'2.0','method':'item/completed','params':{'threadId':'th-20k','turnId':'turn-20k','item':{'id':'a2','type':'agentMessage','text':'SECOND_ANSWER'}}}),flush=True)\n"
+        "    print(json.dumps({'jsonrpc':'2.0','method':'turn/completed','params':{'threadId':'th-20k','turnId':'turn-20k','turn':{'id':'turn-20k','status':'completed'}}}),flush=True)\n"
+        "    break\n",
+        encoding="utf-8",
+    )
+
+    sr = tmp_path / "sr_a6"
+    with open_store(sr) as st:
+        st.upsert_account("cx", "codex", "default:codex", slots=2, auth="authenticated")
+        tid = st.add_task({"prompt": "hi", "cwd": str(tmp_path)})
+        aid = int(st._conn.execute("INSERT INTO attempt(task, account, started, steer_mode) VALUES (?, 'cx', ?, 'live')", (tid, now_ms())).lastrowid)
+        orig_poll = st.poll_pending_controls
+        sleeps = {"n": 0}
+        def _slow_poll(t_id, a_id):
+            if sleeps["n"] < 20:
+                sleeps["n"] += 1
+                import time as _t
+                _t.sleep(0.02)
+            return orig_poll(t_id, a_id)
+        monkeypatch.setattr(st, "poll_pending_controls", _slow_poll)
+        res = run_codex_app_server_turn(
+            st, tid, aid,
+            TurnCommand(argv=[sys.executable, str(srv)], keep_stdin_open=True, transport="codex_app_server"),
+            TurnRequest(prompt="hi", cwd=str(tmp_path), live_steer=True),
+            tmp_path, tmp_path / "cx20k.log", {},
+            wall_timeout_s=60.0,
+        )
+        assert res["ok"] is True
+        assert "FIRST_ANSWER" in res["full_text"]
+        assert "SECOND_ANSWER" in res["full_text"]
+
+
 

@@ -109,6 +109,7 @@ def run_codex_app_server_turn(
     write_q: queue.Queue[tuple[bytes, int | None] | None] = queue.Queue()
     failed_steer_q: queue.Queue[tuple[int, str]] = queue.Queue()
     write_failed = threading.Event()
+    stop_reading = threading.Event()
     t_in: threading.Thread | None = None
     tracker = LivenessTracker(
         startup_timeout_s=min(120.0, wall_timeout_s),
@@ -124,6 +125,14 @@ def run_codex_app_server_turn(
             log_fh.write(f"[{tag}] {text}\n".replace("\r\n", "\n").encode("utf-8", errors="replace"))
             log_fh.flush()
 
+    def _put_line(val: str | None) -> None:
+        while not stop_reading.is_set():
+            try:
+                lines_q.put(val, timeout=0.1)
+                return
+            except queue.Full:
+                continue
+
     def _read_stdout() -> None:
         assert cp and cp.proc.stdout
         try:
@@ -131,31 +140,13 @@ def run_codex_app_server_turn(
                 txt = raw.decode("utf-8", errors="replace").rstrip("\r\n")
                 tracker.mark_output()
                 _log("OUT", txt)
-                try:
-                    lines_q.put_nowait(txt)
-                except queue.Full:
-                    try:
-                        lines_q.get_nowait()
-                    except queue.Empty:
-                        pass
-                    try:
-                        lines_q.put_nowait(txt)
-                    except queue.Full:
-                        pass
+                _put_line(txt)
+                if stop_reading.is_set():
+                    break
         except Exception:
             pass
         finally:
-            try:
-                lines_q.put_nowait(None)
-            except queue.Full:
-                try:
-                    lines_q.get_nowait()
-                except queue.Empty:
-                    pass
-                try:
-                    lines_q.put_nowait(None)
-                except queue.Full:
-                    pass
+            _put_line(None)
 
     def _read_stderr() -> None:
         assert cp and cp.proc.stderr
@@ -473,42 +464,47 @@ def run_codex_app_server_turn(
                 last_db_ts = time.monotonic()
                 store.update_attempt_live(attempt_id, last_event_at=now_ms())
 
-        while not turn_done:
-            _drain_failed_steers()
-            for ctrl in store.poll_pending_controls(task_id, attempt_id):
-                cid = int(ctrl["id"])
-                if cid in dispatched_ctrl_ids:
-                    continue
-                kind = ctrl["kind"]
-                if kind == "steer":
-                    if not turn_started_ack and interrupt_deadline is None:
+        last_ctrl_poll = 0.0
+        eof_seen = False
+        while not turn_done and not eof_seen:
+            now_m = time.monotonic()
+            if (now_m - last_ctrl_poll) >= 0.05:
+                last_ctrl_poll = now_m
+                _drain_failed_steers()
+                for ctrl in store.poll_pending_controls(task_id, attempt_id):
+                    cid = int(ctrl["id"])
+                    if cid in dispatched_ctrl_ids:
                         continue
-                    if not active_turn_id or interrupt_deadline is not None:
-                        dispatched_ctrl_ids.add(cid)
-                        store.mark_control(cid, "refused", "no active turn to steer")
-                    else:
-                        rid = next_id
-                        next_id += 1
-                        dispatched_ctrl_ids.add(cid)
-                        pending_steer_meta[cid] = (str(ctrl.get("sender") or "operator"), str(ctrl["body"]))
-                        if _send({
-                            "jsonrpc": "2.0", "id": rid, "method": "turn/steer",
-                            "params": {"threadId": thread_id, "expectedTurnId": active_turn_id,
-                                       "input": [{"type": "text", "text": str(ctrl["body"])}]},
-                        }, steer_cid=cid):
-                            pending_steer[rid] = cid
+                    kind = ctrl["kind"]
+                    if kind == "steer":
+                        if not turn_started_ack and interrupt_deadline is None:
+                            continue
+                        if not active_turn_id or interrupt_deadline is not None:
+                            dispatched_ctrl_ids.add(cid)
+                            store.mark_control(cid, "refused", "no active turn to steer")
                         else:
-                            _refuse_and_forward_steer(cid, "stdin closed; forwarded to next-turn mail")
-                elif kind in ("interrupt", "cancel"):
-                    dispatched_ctrl_ids.add(cid)
-                    store.update_attempt_live(attempt_id, phase="stopping", last_event_at=now_ms())
-                    if active_turn_id and thread_id:
-                        _send({"jsonrpc": "2.0", "id": next_id, "method": "turn/interrupt",
-                               "params": {"threadId": thread_id, "turnId": active_turn_id}})
-                        next_id += 1
-                    store.mark_control(cid, "applied", f"{kind} dispatched")
-                    error_kind = "cancelled_by_operator" if kind == "cancel" else "interrupted_by_operator"
-                    interrupt_deadline = time.monotonic() + 1.5
+                            rid = next_id
+                            next_id += 1
+                            dispatched_ctrl_ids.add(cid)
+                            pending_steer_meta[cid] = (str(ctrl.get("sender") or "operator"), str(ctrl["body"]))
+                            if _send({
+                                "jsonrpc": "2.0", "id": rid, "method": "turn/steer",
+                                "params": {"threadId": thread_id, "expectedTurnId": active_turn_id,
+                                           "input": [{"type": "text", "text": str(ctrl["body"])}]},
+                            }, steer_cid=cid):
+                                pending_steer[rid] = cid
+                            else:
+                                _refuse_and_forward_steer(cid, "stdin closed; forwarded to next-turn mail")
+                    elif kind in ("interrupt", "cancel"):
+                        dispatched_ctrl_ids.add(cid)
+                        store.update_attempt_live(attempt_id, phase="stopping", last_event_at=now_ms())
+                        if active_turn_id and thread_id:
+                            _send({"jsonrpc": "2.0", "id": next_id, "method": "turn/interrupt",
+                                   "params": {"threadId": thread_id, "turnId": active_turn_id}})
+                            next_id += 1
+                        store.mark_control(cid, "applied", f"{kind} dispatched")
+                        error_kind = "cancelled_by_operator" if kind == "cancel" else "interrupted_by_operator"
+                        interrupt_deadline = time.monotonic() + 1.5
 
             if interrupt_deadline is not None and time.monotonic() >= interrupt_deadline:
                 break
@@ -517,71 +513,83 @@ def run_codex_app_server_turn(
                 error_kind = timeout_reason
                 break
 
-            try:
-                ln = lines_q.get(timeout=0.1)
-            except queue.Empty:
-                continue
-            if ln is None:
-                break
-            if not ln.lstrip().startswith("{"):
-                continue
-            try:
-                msg = json.loads(ln)
-            except ValueError:
-                continue
-            if not isinstance(msg, dict):
-                continue
-
-            if "id" in msg and "method" not in msg:
-                rid = msg.get("id")
-                if rid == turn_start_id and isinstance(msg.get("result"), dict):
-                    t_obj = msg["result"].get("turn") if isinstance(msg["result"].get("turn"), dict) else msg["result"]
-                    active_turn_id = str(t_obj.get("id") or "") or None
-                    if not active_turn_id:
-                        err_msg = "turn/start response missing turn id"
-                        error_kind = "provider_error"
-                        break
-                    turn_started_ack = True
-                    tracker.mark_progress()
-                    if isinstance(t_obj.get("model"), str):
-                        turn_served_model = t_obj["model"]
-                        if exact_model and req.model and turn_served_model != req.model:
-                            error_kind = "first_event_model_mismatch"
-                            break
-                    for m0, p0 in early_notifs:
-                        _handle_notif(m0, p0)
-                        if turn_done:
-                            break
-                    early_notifs.clear()
-                elif rid in pending_steer:
-                    cid = pending_steer.pop(rid)
-                    pending_steer_meta.pop(cid, None)
-                    if "error" in msg:
-                        emsg = str((msg["error"] or {}).get("message") if isinstance(msg["error"], dict) else msg["error"])
-                        store.mark_control(cid, "refused", emsg[:200])
-                    else:
-                        store.mark_control(cid, "joined", "turn/steer accepted")
-                elif rid == turn_start_id and "error" in msg:
-                    err_msg = str((msg["error"] or {}).get("message") if isinstance(msg["error"], dict) else msg["error"])
-                    error_kind = "provider_error"
+            abort_loop = False
+            for batch_i in range(64):
+                try:
+                    ln = lines_q.get(timeout=0.05) if batch_i == 0 else lines_q.get_nowait()
+                except queue.Empty:
                     break
-                continue
+                if ln is None:
+                    eof_seen = True
+                    break
+                if not ln.lstrip().startswith("{"):
+                    continue
+                try:
+                    msg = json.loads(ln)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
 
-            method = str(msg.get("method") or "")
-            params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-            # Account-level telemetry arrives without a turn ID; capture before thread/turn filters.
-            if method == "account/rateLimits/updated":
-                observed_rates.extend(_extract_codex_rate_limits(params))
-                continue
-            # Strict thread/turn correlation (Seat 2 High #12)
-            ev_tid = params.get("threadId")
-            if ev_tid is not None and thread_id and str(ev_tid) != thread_id:
-                continue
-            if not turn_started_ack:
-                if len(early_notifs) < 256:
-                    early_notifs.append((method, params))
-                continue
-            _handle_notif(method, params)
+                if "id" in msg and "method" not in msg:
+                    rid = msg.get("id")
+                    if rid == turn_start_id and isinstance(msg.get("result"), dict):
+                        t_obj = msg["result"].get("turn") if isinstance(msg["result"].get("turn"), dict) else msg["result"]
+                        active_turn_id = str(t_obj.get("id") or "") or None
+                        if not active_turn_id:
+                            err_msg = "turn/start response missing turn id"
+                            error_kind = "provider_error"
+                            abort_loop = True
+                            break
+                        turn_started_ack = True
+                        tracker.mark_progress()
+                        if isinstance(t_obj.get("model"), str):
+                            turn_served_model = t_obj["model"]
+                            if exact_model and req.model and turn_served_model != req.model:
+                                error_kind = "first_event_model_mismatch"
+                                abort_loop = True
+                                break
+                        for m0, p0 in early_notifs:
+                            _handle_notif(m0, p0)
+                            if turn_done:
+                                break
+                        early_notifs.clear()
+                    elif rid in pending_steer:
+                        cid = pending_steer.pop(rid)
+                        pending_steer_meta.pop(cid, None)
+                        if "error" in msg:
+                            emsg = str((msg["error"] or {}).get("message") if isinstance(msg["error"], dict) else msg["error"])
+                            store.mark_control(cid, "refused", emsg[:200])
+                        else:
+                            store.mark_control(cid, "joined", "turn/steer accepted")
+                    elif rid == turn_start_id and "error" in msg:
+                        err_msg = str((msg["error"] or {}).get("message") if isinstance(msg["error"], dict) else msg["error"])
+                        error_kind = "provider_error"
+                        abort_loop = True
+                        break
+                    if turn_done:
+                        break
+                    continue
+
+                method = str(msg.get("method") or "")
+                params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+                # Account-level telemetry arrives without a turn ID; capture before thread/turn filters.
+                if method == "account/rateLimits/updated":
+                    observed_rates.extend(_extract_codex_rate_limits(params))
+                    continue
+                # Strict thread/turn correlation (Seat 2 High #12)
+                ev_tid = params.get("threadId")
+                if ev_tid is not None and thread_id and str(ev_tid) != thread_id:
+                    continue
+                if not turn_started_ack:
+                    if len(early_notifs) < 256:
+                        early_notifs.append((method, params))
+                    continue
+                _handle_notif(method, params)
+                if turn_done:
+                    break
+            if abort_loop:
+                break
 
         write_q.put(None)
         if t_in is not None:
@@ -596,6 +604,7 @@ def run_codex_app_server_turn(
         error_kind = "spawn_failed"
         err_msg = str(exc)[:180]
     finally:
+        stop_reading.set()
         write_q.put(None)
         if t_in is not None:
             t_in.join(timeout=1.0)
