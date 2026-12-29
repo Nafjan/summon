@@ -26,8 +26,8 @@ from summon_core.lease import FAR_FUTURE_MS, acquire_lease, release_leases
 from summon_core.live_codex import run_codex_app_server_turn
 from summon_core.liveness import LivenessTracker
 from summon_core.proc import (
-    birth_token_pid, close_job, is_process_alive, kill_pid_tree, process_birth_token, spawn_contained,
-    stop_scope_unit, stop_tree, verify_descendants_dead,
+    birth_token_pid, close_job, is_process_alive, kill_pid_tree, make_scope_unit_hint,
+    process_birth_token, spawn_contained, stop_scope_unit, stop_tree, verify_descendants_dead,
 )
 from summon_core.store import Store, canonical_json, now_ms
 
@@ -562,7 +562,7 @@ def run_attempt(
         log_fh = log_path.open("wb")
         use_stdin = cmd.stdin_text is not None or cmd.keep_stdin_open
         root_tag = hashlib.sha256(str(store.path).encode("utf-8")).hexdigest()[:8]
-        unit_hint = f"summon-{root_tag}-a{int(attempt_id)}-{os.urandom(4).hex()}.scope"
+        unit_hint = make_scope_unit_hint(root_tag, int(attempt_id))
         with store.tx() as conn:
             conn.execute("UPDATE attempt SET launch_state = 'spawning', scope_unit = ? WHERE id = ?", (unit_hint, attempt_id))
         cp = spawn_contained(cmd.argv, cwd=str(cwd), env=env, stdin_pipe=use_stdin, memory_limit_mb=memory_limit_mb, unit_hint=unit_hint)

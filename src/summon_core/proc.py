@@ -464,6 +464,13 @@ def _birth_matches_os(birth: str | None) -> bool:
     return prefix == "posix"
 
 
+def make_scope_unit_hint(root_tag: str, attempt_id: int) -> str | None:
+    """Generate a Linux systemd scope unit name (matching proc_linux._valid) ONLY on Linux."""
+    if sys.platform != "linux":
+        return None
+    return f"summon-{root_tag}-a{int(attempt_id)}-{os.urandom(4).hex()}.scope"
+
+
 def stop_scope_unit(scope_unit: str | None, *, grace_s: float = 2.0) -> bool:
     """Stop a Linux systemd user scope unit if applicable; fail closed otherwise."""
     if sys.platform == "linux" and scope_unit:

@@ -15,7 +15,7 @@ from typing import Any
 from summon_adapters.base import QuotaWindow, TurnCommand, TurnRequest, canonical_vendor, truncate_summary
 from summon_core.lease import acquire_lease
 from summon_core.liveness import LivenessTracker
-from summon_core.proc import close_job, spawn_contained, stop_tree
+from summon_core.proc import close_job, make_scope_unit_hint, spawn_contained, stop_tree
 from summon_core.store import Store, now_ms
 
 _OK_TERMINAL = frozenset({"completed", "succeeded", "success"})
@@ -266,7 +266,7 @@ def run_codex_app_server_turn(
     early_res: dict[str, Any] | None = None
     try:
         root_tag = hashlib.sha256(str(store.path).encode("utf-8")).hexdigest()[:8]
-        unit_hint = f"summon-{root_tag}-a{int(attempt_id)}-{os.urandom(4).hex()}.scope"
+        unit_hint = make_scope_unit_hint(root_tag, int(attempt_id))
         with store.tx() as conn:
             conn.execute("UPDATE attempt SET launch_state = 'spawning', scope_unit = ? WHERE id = ?", (unit_hint, attempt_id))
         cp = spawn_contained(cmd.argv, cwd=str(cwd), env=env, stdin_pipe=True, memory_limit_mb=memory_limit_mb, unit_hint=unit_hint)

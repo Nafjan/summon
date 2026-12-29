@@ -2,14 +2,28 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 from summon_core.lease import FAR_FUTURE_MS
-from summon_core.proc import birth_token_pid, is_process_alive, process_birth_token, run_flags
+from summon_core.proc import (
+    birth_token_pid, close_job, is_process_alive, kill_pid_tree, linux_birth_is_prior_boot,
+    make_scope_unit_hint, process_birth_token, run_flags, spawn_contained, stop_scope_unit,
+    stop_tree, verify_descendants_dead,
+)
+
+_GIT_GO_GATE_PY = (
+    "import json,subprocess,sys;"
+    "go=sys.stdin.buffer.read(1);"
+    "sys.exit(125) if go!=b'G' else None;"
+    "argv=json.loads(sys.argv[1]);"
+    "sys.exit(subprocess.call(argv))"
+)
 from summon_core.store import (
     Store,
     canonical_json,
@@ -163,8 +177,30 @@ def _ref_outcome(repo_cwd: Path, ref_name: str, target_sha: str) -> str:
     return "unknown"
 
 
+def _merge_git_child_dead(meta: dict[str, Any]) -> bool:
+    if "git_pid" not in meta and "git_scope_unit" not in meta:
+        return True
+    gpid = meta.get("git_pid")
+    gbirth = meta.get("git_birth")
+    gscope = meta.get("git_scope_unit")
+    gcontained = bool(meta.get("git_contained"))
+    sup = meta.get("supervisor")
+    if linux_birth_is_prior_boot(gbirth or sup):
+        return True
+    if gpid and is_process_alive(gpid, gbirth):
+        killed = bool(kill_pid_tree(gpid, gbirth, scope_unit=gscope) if gscope else kill_pid_tree(gpid, gbirth))
+        return bool(killed and not is_process_alive(gpid, gbirth))
+    if gscope and sys.platform == "linux":
+        return bool(stop_scope_unit(gscope))
+    if os.name == "nt":
+        return bool(gcontained)
+    if sys.platform == "linux":
+        return False
+    return bool(verify_descendants_dead(gpid, gbirth, scope_unit=gscope)) if gpid else True
+
+
 def reconcile_merge_claim(store: Store, task_id: int, repo_cwd: Path) -> str | None:
-    """Reconcile a stranded merge:<task_id> claim against the original repo's Git ref once merger exits."""
+    """Reconcile a stranded merge:<task_id> claim against the original repo's Git ref once merger and Git child exit."""
     merge_res = f"merge:{int(task_id)}"
     lease_row = store.query_one("SELECT holder, fence FROM lease WHERE resource = ?", (merge_res,))
     if lease_row is None:
@@ -192,6 +228,8 @@ def reconcile_merge_claim(store: Store, task_id: int, repo_cwd: Path) -> str | N
     caller_gdir = _repo_common_dir(repo_cwd)
     if caller_gdir is None or (expected_gdir and caller_gdir != expected_gdir):
         return "unknown"
+    if not _merge_git_child_dead(meta):
+        return "active"
     outcome = _ref_outcome(repo_cwd, str(ref_name), str(new_sha))
     if outcome == "unknown":
         return "unknown"
@@ -304,60 +342,81 @@ def merge_gate(
         merge_res = f"merge:{int(task_id)}"
         merge_fence: int | None = None
         merge_released = False
-        with store.tx() as conn:
-            tr = conn.execute("SELECT state, head, ruling_rev FROM task WHERE id = ?", (int(task_id),)).fetchone()
-            if not tr or tr["state"] not in ("ready", "done") or tr["head"] != task["head"]:
-                return {"ok": False, "reason": "task state or head changed during prospective merge"}
-            if int(tr["ruling_rev"] or 0) != int(receipt["ruling_rev"] or 0):
-                return {"ok": False, "reason": "new ruling arrived during prospective merge"}
-            la = conn.execute("SELECT id, ended, error FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1", (int(task_id),)).fetchone()
-            if not la or la["ended"] is None or la["error"] is not None or int(la["id"]) != int(receipt["attempt"]):
-                return {"ok": False, "reason": "attempt changed during prospective merge"}
-            cur_rec = conn.execute(
-                "SELECT id, sha, exit_code, ruling_rev FROM gate_receipt WHERE attempt = ? AND stage = 'head_green' ORDER BY id DESC LIMIT 1",
-                (int(la["id"]),),
-            ).fetchone()
-            if (not cur_rec or int(cur_rec["id"]) != int(receipt["id"])
-                    or int(cur_rec["exit_code"]) != 0
-                    or cur_rec["sha"] != task["head"]
-                    or int(cur_rec["ruling_rev"] or 0) != int(tr["ruling_rev"] or 0)):
-                return {"ok": False, "reason": "latest head_green receipt changed or failed during prospective merge"}
-            existing_mc = conn.execute(
-                "SELECT holder FROM lease WHERE resource = ?",
-                (merge_res,),
-            ).fetchone()
-            if existing_mc is not None:
-                return {"ok": False, "reason": "merge already in progress for this task"}
-            merge_sup = process_birth_token(os.getpid())
-            merge_fence = store.next_fence(
-                "merge.claim",
-                {
-                    "resource": merge_res, "attempt": int(receipt["attempt"]),
-                    "ref_name": ref_name, "target_branch": target_branch,
-                    "old_target": old_target, "new_sha": new_sha,
-                    "receipt_id": int(receipt["id"]), "ruling_rev": int(receipt["ruling_rev"] or 0),
-                    "supervisor": merge_sup,
-                    "repo_cwd": str(repo_cwd.resolve()),
-                    "git_common_dir": _repo_common_dir(repo_cwd),
-                },
-                task_id=int(task_id), conn=conn,
-            )
-            conn.execute(
-                "INSERT INTO lease(resource, holder, fence, expires, indeterminate) VALUES (?, ?, ?, ?, 1)",
-                (merge_res, int(receipt["attempt"]), merge_fence, FAR_FUTURE_MS),
-            )
+        git_stopped = True
+        if checked == target_branch:
+            if git_head(repo_cwd) != old_target:
+                return {"ok": False, "reason": "target branch moved before fast-forward"}
+            git_argv = ["git", "merge", "--ff-only", new_sha]
+        else:
+            git_argv = ["git", "update-ref", ref_name, new_sha, old_target]
+        root_tag = hashlib.sha256(str(store.path).encode("utf-8")).hexdigest()[:8]
+        git_unit_hint = make_scope_unit_hint(root_tag, int(receipt["attempt"]))
+        git_cp = spawn_contained(
+            [sys.executable, "-c", _GIT_GO_GATE_PY, json.dumps(git_argv)],
+            cwd=str(repo_cwd), stdin_pipe=True, unit_hint=git_unit_hint,
+        )
         try:
-            # Perform Git ref update OUTSIDE BEGIN IMMEDIATE while pinned merge:<task_id> claim blocks rulings/cancels
-            if checked == target_branch:
-                if git_head(repo_cwd) != old_target:
-                    return {"ok": False, "reason": "target branch moved before fast-forward"}
-                ff = _git(["merge", "--ff-only", new_sha], repo_cwd, check=False)
-                if ff.returncode != 0:
-                    return {"ok": False, "reason": f"fast-forward failed: {ff.stderr.strip()}"}
-            else:
-                upd = _git(["update-ref", ref_name, new_sha, old_target], repo_cwd, check=False)
-                if upd.returncode != 0:
-                    return {"ok": False, "reason": f"atomic update-ref failed (target moved): {upd.stderr.strip()}"}
+            with store.tx() as conn:
+                tr = conn.execute("SELECT state, head, ruling_rev FROM task WHERE id = ?", (int(task_id),)).fetchone()
+                if not tr or tr["state"] not in ("ready", "done") or tr["head"] != task["head"]:
+                    return {"ok": False, "reason": "task state or head changed during prospective merge"}
+                if int(tr["ruling_rev"] or 0) != int(receipt["ruling_rev"] or 0):
+                    return {"ok": False, "reason": "new ruling arrived during prospective merge"}
+                la = conn.execute("SELECT id, ended, error FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1", (int(task_id),)).fetchone()
+                if not la or la["ended"] is None or la["error"] is not None or int(la["id"]) != int(receipt["attempt"]):
+                    return {"ok": False, "reason": "attempt changed during prospective merge"}
+                cur_rec = conn.execute(
+                    "SELECT id, sha, exit_code, ruling_rev FROM gate_receipt WHERE attempt = ? AND stage = 'head_green' ORDER BY id DESC LIMIT 1",
+                    (int(la["id"]),),
+                ).fetchone()
+                if (not cur_rec or int(cur_rec["id"]) != int(receipt["id"])
+                        or int(cur_rec["exit_code"]) != 0
+                        or cur_rec["sha"] != task["head"]
+                        or int(cur_rec["ruling_rev"] or 0) != int(tr["ruling_rev"] or 0)):
+                    return {"ok": False, "reason": "latest head_green receipt changed or failed during prospective merge"}
+                existing_mc = conn.execute(
+                    "SELECT holder FROM lease WHERE resource = ?",
+                    (merge_res,),
+                ).fetchone()
+                if existing_mc is not None:
+                    return {"ok": False, "reason": "merge already in progress for this task"}
+                merge_sup = process_birth_token(os.getpid())
+                merge_fence = store.next_fence(
+                    "merge.claim",
+                    {
+                        "resource": merge_res, "attempt": int(receipt["attempt"]),
+                        "ref_name": ref_name, "target_branch": target_branch,
+                        "old_target": old_target, "new_sha": new_sha,
+                        "receipt_id": int(receipt["id"]), "ruling_rev": int(receipt["ruling_rev"] or 0),
+                        "supervisor": merge_sup,
+                        "repo_cwd": str(repo_cwd.resolve()),
+                        "git_common_dir": _repo_common_dir(repo_cwd),
+                        "git_pid": git_cp.pid,
+                        "git_birth": git_cp.birth,
+                        "git_scope_unit": git_cp.scope_unit,
+                        "git_contained": bool(git_cp.contained),
+                    },
+                    task_id=int(task_id), conn=conn,
+                )
+                conn.execute(
+                    "INSERT INTO lease(resource, holder, fence, expires, indeterminate) VALUES (?, ?, ?, ?, 1)",
+                    (merge_res, int(receipt["attempt"]), merge_fence, FAR_FUTURE_MS),
+                )
+            # Release GO-gate ONLY after merge.claim commits the Git child identity!
+            assert git_cp.proc.stdin is not None
+            git_cp.proc.stdin.write(b"G")
+            git_cp.proc.stdin.flush()
+            out_b, err_b = git_cp.proc.communicate(timeout=120)
+            rc = int(git_cp.proc.returncode or 0)
+            git_stopped = bool(stop_tree(git_cp, grace_s=1.0))
+            close_job(git_cp)
+            git_cp = None
+            if rc != 0:
+                msg = (err_b or out_b or b"").decode("utf-8", errors="replace").strip()
+                prefix = "fast-forward failed" if checked == target_branch else "atomic update-ref failed (target moved)"
+                return {"ok": False, "reason": f"{prefix}: {msg}"}
+            if not git_stopped:
+                return {"ok": False, "reason": "git ref-update process cleanup unverified; merge claim kept pinned"}
             # Short tx 2: record merged completion and atomically release exact pinned claim
             with store.tx() as conn:
                 conn.execute("UPDATE task SET state = 'done', head = ?, reason = ? WHERE id = ?",
@@ -367,7 +426,17 @@ def merge_gate(
                 conn.execute("DELETE FROM lease WHERE resource = ? AND fence = ?", (merge_res, merge_fence))
                 merge_released = True
         finally:
-            if not merge_released and merge_fence is not None:
+            if git_cp is not None:
+                if git_cp.proc.stdin is not None:
+                    try:
+                        git_cp.proc.stdin.close()
+                    except OSError:
+                        pass
+                stopped_now = bool(stop_tree(git_cp, grace_s=1.0))
+                close_job(git_cp)
+                git_cp = None
+                git_stopped = stopped_now and git_stopped
+            if not merge_released and merge_fence is not None and git_stopped:
                 outcome = _ref_outcome(repo_cwd, ref_name, new_sha)
                 if outcome == "committed":
                     with store.tx() as conn:

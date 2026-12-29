@@ -916,4 +916,120 @@ def test_wave_a6_live_codex_backpressure_preserves_all_completed_answers(
         assert "SECOND_ANSWER" in res["full_text"]
 
 
+def test_wave_a7_readonly_pre_pid_no_lease_windows_scope_and_surviving_git_child(tmp_path: Path) -> None:
+    import sys
+    import summon_core.proc as proc_mod
+    from summon_core.capacity import admit_and_reserve
+    from summon_core.contract import dispatch_verb
+    from summon_core.gate import _repo_common_dir, reconcile_merge_claim
+    from summon_core.lease import FAR_FUTURE_MS
+    from summon_core.proc import make_scope_unit_hint, process_birth_token
+
+    # 1. Platform-gated scope_unit hint
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(proc_mod.sys, "platform", "win32")
+        assert make_scope_unit_hint("abcd1234", 7) is None
+        mp.setattr(proc_mod.sys, "platform", "linux")
+        h = make_scope_unit_hint("abcd1234", 7)
+        assert h is not None and h.startswith("summon-abcd1234-a7-") and h.endswith(".scope")
+
+    repo = tmp_path / "r_a7"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+    (repo / "a.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
+    old_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    subprocess.run(["git", "checkout", "-qb", "feat"], cwd=repo, check=True)
+    (repo / "a.txt").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "feat"], cwd=repo, check=True)
+    new_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=repo, check=True)
+
+    sr = tmp_path / "sr_a7"
+    with open_store(sr) as st:
+        st.upsert_account("a1", "claude", "default:claude", slots=1, auth="authenticated")
+
+        # 2. Read-only pre-PID crash with ZERO leases blocks plain requeue, reply --requeue, and admission
+        t_ro = st.add_task({"title": "ro_pre", "prompt": "p", "cwd": str(repo)})
+        st._conn.execute(
+            "INSERT INTO attempt(task, account, started, ended, error, supervisor, scope_unit, launch_state) "
+            "VALUES (?, 'a1', 1, 2, 'supervisor_crashed', 'linux:999:1:boot-A', 'summon-ro.scope', 'aborted')",
+            (t_ro,),
+        )
+        st.set_task_state(t_ro, "unknown")
+        assert int(st.query_one("SELECT COUNT(*) AS c FROM lease")["c"]) == 0
+        assert dispatch_verb("task", {"action": "requeue", "title": str(t_ro), "cwd": str(repo)}, state_root=sr)["ok"] is False
+        assert dispatch_verb("task", {"action": "reply", "title": str(t_ro), "prompt": "go", "requeue": True, "cwd": str(repo)}, state_root=sr)["ok"] is False
+        st._conn.execute("UPDATE task SET state = 'queued' WHERE id = ?", (t_ro,))
+        st._conn.commit()
+        dec_ro, aid_ro, _ = admit_and_reserve(st, t_ro, "dead:1", free_ram_mb=4096)
+        assert dec_ro.action == "hold" and aid_ro is None
+
+        # 3. Non-Linux pre-PID crash (scope_unit=NULL) refuses plain requeue, reconciles cleanly, then admits
+        t_win = st.add_task({"title": "win_pre", "prompt": "p", "cwd": str(repo)})
+        st._conn.execute(
+            "INSERT INTO attempt(task, account, started, ended, error, supervisor, scope_unit, launch_state) "
+            "VALUES (?, 'a1', 1, 2, 'supervisor_crashed', 'dead:1', NULL, 'aborted')",
+            (t_win,),
+        )
+        st.set_task_state(t_win, "unknown")
+        st._conn.commit()
+        assert dispatch_verb("task", {"action": "requeue", "title": str(t_win), "cwd": str(repo)}, state_root=sr)["ok"] is False
+        r_rec = dispatch_verb("task", {"action": "reconcile", "title": str(t_win), "requeue": True, "cwd": str(repo)}, state_root=sr)
+        assert r_rec["ok"] is True and r_rec["state"] == "queued"
+        dec_w, aid_w, _ = admit_and_reserve(st, t_win, "dead:2", free_ram_mb=4096)
+        assert dec_w.action == "admit" and aid_w is not None
+        st._conn.execute("UPDATE attempt SET ended = 9 WHERE id = ?", (aid_w,))
+        st._conn.commit()
+
+        # 4. Real merge_gate records git_pid/git_birth/git_contained in merge.claim
+        t_mg = st.add_task({"title": "mg7", "prompt": "p", "write": True, "cwd": str(repo)})
+        a_mg = int(st._conn.execute("INSERT INTO attempt(task, account, head, ended, started, ruling_rev) VALUES (?, 'a1', ?, 1, 1, 0)", (t_mg, new_sha)).lastrowid)
+        st.set_task_state(t_mg, "ready", head=new_sha)
+        st._conn.execute("INSERT INTO gate_receipt(attempt, stage, sha, argv_json, exit_code, log_sha256, at, ruling_rev) VALUES (?, 'head_green', ?, '[]', 0, 'ok', 1, 0)", (a_mg, new_sha))
+        st._conn.commit()
+        mg_res = merge_gate(st, t_mg, repo, sr, target_branch="main")
+        assert mg_res["ok"] is True
+        ev_mc = json.loads(st.query_one("SELECT data_json FROM event WHERE task = ? AND kind = 'merge.claim' ORDER BY seq DESC LIMIT 1", (t_mg,))["data_json"])
+        assert ev_mc["git_pid"] and ev_mc["git_birth"] and "git_contained" in ev_mc
+
+        # 5. Surviving Git child prevents premature rolled_back until confirmed dead
+        subprocess.run(["git", "update-ref", "refs/heads/main", old_sha, new_sha], cwd=repo, check=True)
+        sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            s_birth = process_birth_token(sleeper.pid)
+            t_sg = st.add_task({"title": "sg", "prompt": "p", "write": True, "cwd": str(repo)})
+            a_sg = int(st._conn.execute("INSERT INTO attempt(task, account, head, ended, started) VALUES (?, 'a1', ?, 1, 1)", (t_sg, new_sha)).lastrowid)
+            st.set_task_state(t_sg, "ready", head=new_sha)
+            f_sg = st.append_event(
+                "merge.claim",
+                {
+                    "ref_name": "refs/heads/main", "target_branch": "main",
+                    "old_target": old_sha, "new_sha": new_sha, "supervisor": "dead:99999",
+                    "repo_cwd": str(repo.resolve()), "git_common_dir": _repo_common_dir(repo),
+                    "git_pid": sleeper.pid, "git_birth": s_birth, "git_scope_unit": None,
+                    "git_contained": True,
+                },
+                task_id=t_sg,
+            )
+            st._conn.execute("INSERT INTO lease(resource, holder, fence, expires, indeterminate) VALUES (?, ?, ?, ?, 1)", (f"merge:{t_sg}", a_sg, f_sg, FAR_FUTURE_MS))
+            st._conn.commit()
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr("summon_core.gate.kill_pid_tree", lambda *a, **k: False)
+                assert reconcile_merge_claim(st, t_sg, repo) == "active"
+                assert st.query_one("SELECT 1 FROM lease WHERE resource = ?", (f"merge:{t_sg}",)) is not None
+                with pytest.raises(RuntimeError, match="merge in progress"):
+                    st.increment_ruling_rev(t_sg, "block me")
+            assert reconcile_merge_claim(st, t_sg, repo) == "rolled_back"
+            assert st.query_one("SELECT 1 FROM lease WHERE resource = ?", (f"merge:{t_sg}",)) is None
+        finally:
+            if sleeper.poll() is None:
+                sleeper.kill()
+                sleeper.wait(timeout=3)
+
+
 

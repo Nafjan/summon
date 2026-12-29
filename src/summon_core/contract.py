@@ -27,6 +27,7 @@ from summon_core.capacity import (
     probe_machine,
     release_hold,
     sync_accounts_from_registry,
+    unresolved_task_attempt_reason,
 )
 from summon_core.gate import bisect_fault, merge_gate, reconcile_merge_claim, run_check, why_claim
 from summon_core.lease import pick_next_queued, release_leases, wip_counts
@@ -165,38 +166,7 @@ def _has_active_merge_claim(conn: Any, tid: int) -> bool:
 
 
 def _unresolved_task_reason(conn: Any, tid: int) -> str | None:
-    if _has_active_merge_claim(conn, tid):
-        return f"merge in progress for t-{tid}"
-    pin = conn.execute(
-        "SELECT l.resource, a.id FROM lease l JOIN attempt a ON a.id = l.holder "
-        "WHERE a.task = ? AND l.indeterminate = 1 LIMIT 1",
-        (int(tid),),
-    ).fetchone()
-    if pin is not None:
-        return f"t-{tid} has pinned indeterminate lease {pin['resource']} on attempt#{pin['id']} (reconcile first)"
-    open_att = conn.execute(
-        "SELECT id FROM attempt WHERE task = ? AND ended IS NULL LIMIT 1",
-        (int(tid),),
-    ).fetchone()
-    if open_att is not None:
-        return f"t-{tid} has open attempt#{open_att['id']}"
-    la = conn.execute(
-        "SELECT id, error FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1",
-        (int(tid),),
-    ).fetchone()
-    if la is not None and la["error"] == "cleanup_unverified":
-        end_seq_row = conn.execute(
-            "SELECT COALESCE(max(seq), 0) AS s FROM event WHERE task = ? AND kind = 'attempt.end'",
-            (int(tid),),
-        ).fetchone()
-        end_seq = int(end_seq_row["s"] if end_seq_row else 0)
-        rec_row = conn.execute(
-            "SELECT 1 FROM event WHERE task = ? AND kind = 'task.reconciled' AND seq > ? LIMIT 1",
-            (int(tid), end_seq),
-        ).fetchone()
-        if rec_row is None:
-            return f"t-{tid} has unverified cleanup on attempt#{la['id']} (reconcile first)"
-    return None
+    return unresolved_task_attempt_reason(conn, int(tid))
 
 
 def _cancel_task(store: Store, tid: int, reason: str = "cancelled by operator") -> dict[str, Any]:
@@ -981,6 +951,7 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                        FROM attempt
                        WHERE task = ?
                          AND (ended IS NULL
+                              OR (pid IS NULL AND launch_state IN ('spawning', 'aborted'))
                               OR id IN (SELECT holder FROM lease WHERE indeterminate = 1)
                               OR id = (SELECT max(id) FROM attempt WHERE task = ?))
                        ORDER BY id DESC""",

@@ -346,6 +346,60 @@ def _active_holds(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any]]]:
     return by_target
 
 
+def unresolved_task_attempt_reason(conn: sqlite3.Connection, task_id: int) -> str | None:
+    """Return refusal reason if any attempt of task_id is unresolved (even with no lease)."""
+    tid = int(task_id)
+    mc = conn.execute(
+        "SELECT 1 FROM lease WHERE resource = ? AND (indeterminate = 1 OR expires > ?)",
+        (f"merge:{tid}", now_ms()),
+    ).fetchone()
+    if mc is not None:
+        return f"merge in progress for t-{tid}"
+    pin = conn.execute(
+        "SELECT l.resource, a.id FROM lease l JOIN attempt a ON a.id = l.holder "
+        "WHERE a.task = ? AND l.indeterminate = 1 LIMIT 1",
+        (tid,),
+    ).fetchone()
+    if pin is not None:
+        return f"t-{tid} has pinned indeterminate lease {pin['resource']} on attempt#{pin['id']} (reconcile first)"
+    open_att = conn.execute(
+        "SELECT id FROM attempt WHERE task = ? AND ended IS NULL LIMIT 1",
+        (tid,),
+    ).fetchone()
+    if open_att is not None:
+        return f"t-{tid} has open attempt#{open_att['id']}"
+    rec_row = conn.execute(
+        "SELECT COALESCE(max(seq), 0) AS s FROM event WHERE task = ? AND kind = 'task.reconciled'",
+        (tid,),
+    ).fetchone()
+    last_rec_seq = int(rec_row["s"] if rec_row else 0)
+    unsettled = conn.execute(
+        "SELECT id, scope_unit, supervisor FROM attempt "
+        "WHERE task = ? AND pid IS NULL AND launch_state IN ('spawning', 'aborted') "
+        "ORDER BY id DESC LIMIT 1",
+        (tid,),
+    ).fetchone()
+    if unsettled is not None:
+        ev_row = conn.execute(
+            "SELECT COALESCE(max(seq), 0) AS s FROM event WHERE task = ? AND kind IN ('attempt.start', 'attempt.end', 'attempt.reconciled_unknown')",
+            (tid,),
+        ).fetchone()
+        if last_rec_seq <= int(ev_row["s"] if ev_row else 0):
+            return f"t-{tid} has unsettled pre-PID launch on attempt#{unsettled['id']} (reconcile first)"
+    la = conn.execute(
+        "SELECT id, error FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1",
+        (tid,),
+    ).fetchone()
+    if la is not None and la["error"] in ("cleanup_unverified", "supervisor_crashed", "orphaned_process"):
+        ev_row = conn.execute(
+            "SELECT COALESCE(max(seq), 0) AS s FROM event WHERE task = ? AND kind IN ('attempt.end', 'attempt.reconciled_unknown')",
+            (tid,),
+        ).fetchone()
+        if last_rec_seq <= int(ev_row["s"] if ev_row else 0):
+            return f"t-{tid} has unreconciled {la['error']} on attempt#{la['id']} (reconcile first)"
+    return None
+
+
 def _task_block_reason(
     conn: sqlite3.Connection, task: dict[str, Any], *,
     ram_floor_mb: int = 2048, max_unread_results: int = DEFAULT_MAX_UNREAD,
@@ -366,19 +420,11 @@ def _task_block_reason(
         return ("hold", "MANUAL_REQUIRED: uncertain remote execution state")
     tid = task.get("id")
     if tid is not None:
-        pin = conn.execute(
-            "SELECT l.resource, a.id FROM lease l JOIN attempt a ON a.id = l.holder "
-            "WHERE a.task = ? AND l.indeterminate = 1 LIMIT 1",
-            (int(tid),),
-        ).fetchone()
-        if pin is not None:
-            return ("hold", f"MANUAL_REQUIRED: unresolved indeterminate lease {pin['resource']} on attempt#{pin['id']}")
-        open_att = conn.execute(
-            "SELECT id FROM attempt WHERE task = ? AND ended IS NULL LIMIT 1",
-            (int(tid),),
-        ).fetchone()
-        if open_att is not None:
-            return ("wait", f"attempt#{open_att['id']} still open")
+        unres = unresolved_task_attempt_reason(conn, int(tid))
+        if unres is not None:
+            if unres.startswith(f"t-{int(tid)} has open attempt"):
+                return ("wait", unres)
+            return ("hold", f"MANUAL_REQUIRED: {unres}")
     if spec.get("requires_paid") and not spec.get("paid_consent"):
         return ("hold", "MANUAL_REQUIRED: first paid spend requires explicit consent")
     if role not in ("review", "merge", "synth"):
