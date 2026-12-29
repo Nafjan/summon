@@ -442,6 +442,15 @@ def _linux_birth_matches_boot(birth: str | None) -> bool:
     return bool(len(parts) >= 4 and parts[0] == "linux" and cur_boot and parts[3] == cur_boot)
 
 
+def linux_birth_is_prior_boot(birth: str | None) -> bool:
+    """Return True ONLY when birth carries a valid 4-part Linux boot_id different from current boot."""
+    if sys.platform != "linux" or not birth:
+        return False
+    parts = str(birth).split(":")
+    cur_boot = _linux_boot_id()
+    return bool(len(parts) >= 4 and parts[0] == "linux" and cur_boot and parts[3] and parts[3] != cur_boot)
+
+
 def _birth_matches_os(birth: str | None) -> bool:
     if not birth:
         return False

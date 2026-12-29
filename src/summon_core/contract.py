@@ -32,8 +32,8 @@ from summon_core.gate import bisect_fault, merge_gate, reconcile_merge_claim, ru
 from summon_core.lease import pick_next_queued, release_leases, wip_counts
 from summon_core.mail import cancel_message, list_unread, pull_unread, send_message
 from summon_core.proc import (
-    birth_token_pid, is_process_alive, kill_pid_tree, process_birth_token, stop_scope_unit,
-    verify_descendants_dead,
+    birth_token_pid, is_process_alive, kill_pid_tree, linux_birth_is_prior_boot,
+    process_birth_token, stop_scope_unit, verify_descendants_dead,
 )
 from summon_core.runner import reconcile_running_attempts, run_attempt
 from summon_core.store import MAX_MESSAGE_CHARS, Store, now_ms
@@ -162,6 +162,41 @@ def _has_active_merge_claim(conn: Any, tid: int) -> bool:
         "SELECT 1 FROM lease WHERE resource = ? AND (indeterminate = 1 OR expires > ?)",
         (f"merge:{int(tid)}", now_ms()),
     ).fetchone() is not None
+
+
+def _unresolved_task_reason(conn: Any, tid: int) -> str | None:
+    if _has_active_merge_claim(conn, tid):
+        return f"merge in progress for t-{tid}"
+    pin = conn.execute(
+        "SELECT l.resource, a.id FROM lease l JOIN attempt a ON a.id = l.holder "
+        "WHERE a.task = ? AND l.indeterminate = 1 LIMIT 1",
+        (int(tid),),
+    ).fetchone()
+    if pin is not None:
+        return f"t-{tid} has pinned indeterminate lease {pin['resource']} on attempt#{pin['id']} (reconcile first)"
+    open_att = conn.execute(
+        "SELECT id FROM attempt WHERE task = ? AND ended IS NULL LIMIT 1",
+        (int(tid),),
+    ).fetchone()
+    if open_att is not None:
+        return f"t-{tid} has open attempt#{open_att['id']}"
+    la = conn.execute(
+        "SELECT id, error FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1",
+        (int(tid),),
+    ).fetchone()
+    if la is not None and la["error"] == "cleanup_unverified":
+        end_seq_row = conn.execute(
+            "SELECT COALESCE(max(seq), 0) AS s FROM event WHERE task = ? AND kind = 'attempt.end'",
+            (int(tid),),
+        ).fetchone()
+        end_seq = int(end_seq_row["s"] if end_seq_row else 0)
+        rec_row = conn.execute(
+            "SELECT 1 FROM event WHERE task = ? AND kind = 'task.reconciled' AND seq > ? LIMIT 1",
+            (int(tid), end_seq),
+        ).fetchone()
+        if rec_row is None:
+            return f"t-{tid} has unverified cleanup on attempt#{la['id']} (reconcile first)"
+    return None
 
 
 def _cancel_task(store: Store, tid: int, reason: str = "cancelled by operator") -> dict[str, Any]:
@@ -920,8 +955,9 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                 if trow["state"] == "unknown" and bool((trow["spec"] or {}).get("side_effects")):
                     return compact("task", ok=False, task=tid, state="unknown", summary=f"refused: t-{tid} has indeterminate side effects (reconcile first)")
                 with store.tx() as conn:
-                    if _has_active_merge_claim(conn, tid):
-                        return compact("task", ok=False, task=tid, summary=f"refused: merge in progress for t-{tid}")
+                    unres = _unresolved_task_reason(conn, tid)
+                    if unres:
+                        return compact("task", ok=False, task=tid, state=trow["state"], summary=f"refused: {unres}")
                 store.set_task_state(tid, "queued", reason="requeued by operator")
                 return compact("task", ok=True, task=tid, state="queued", summary=f"requeued t-{tid}")
             if action == "reconcile":
@@ -935,44 +971,62 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                 mc_st = reconcile_merge_claim(store, tid, repo_cwd)
                 if mc_st == "active":
                     return compact("task", ok=False, task=tid, state="unknown", summary=f"refused: merge in progress for t-{tid}")
+                if mc_st == "unknown":
+                    return compact("task", ok=False, task=tid, state="unknown",
+                                   summary=f"refused: stranded merge claim for t-{tid} cannot be verified in this repository")
                 if mc_st == "committed":
                     return compact("task", ok=True, task=tid, state="done", summary=f"reconciled committed merge for t-{tid}")
-                att = store.query_one(
-                    "SELECT id, pid, birth, supervisor, scope_unit, launch_state, ended FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1",
-                    (tid,),
+                atts = store.query(
+                    """SELECT id, pid, birth, supervisor, scope_unit, launch_state, ended
+                       FROM attempt
+                       WHERE task = ?
+                         AND (ended IS NULL
+                              OR id IN (SELECT holder FROM lease WHERE indeterminate = 1)
+                              OR id = (SELECT max(id) FROM attempt WHERE task = ?))
+                       ORDER BY id DESC""",
+                    (tid, tid),
                 )
-                if att:
-                    spid = birth_token_pid(att["supervisor"])
-                    if spid and is_process_alive(spid, att["supervisor"]):
+                for a in atts:
+                    spid = birth_token_pid(a["supervisor"])
+                    if spid and is_process_alive(spid, a["supervisor"]):
                         return compact("task", ok=False, task=tid, state="unknown", summary=f"refused: supervisor for t-{tid} is still alive")
-                    if att["pid"] and is_process_alive(att["pid"], att["birth"]):
-                        kill_pid_tree(att["pid"], att["birth"], scope_unit=att["scope_unit"])
-                        if is_process_alive(att["pid"], att["birth"]):
-                            return compact("task", ok=False, task=tid, state="unknown", summary=f"refused: child process for t-{tid} is still alive")
-                    if att["scope_unit"] and sys.platform == "linux":
-                        scope_dead = stop_scope_unit(att["scope_unit"]) or verify_descendants_dead(
-                            att["pid"], att["birth"], scope_unit=att["scope_unit"]
+                    prior_boot = linux_birth_is_prior_boot(a["supervisor"])
+                    if a["scope_unit"] and not a["pid"] and not prior_boot:
+                        return compact(
+                            "task", ok=False, task=tid, state="unknown",
+                            summary=f"refused: launch for t-{tid} ({a['scope_unit']}) never settled (no PID recorded); lease kept indeterminate",
                         )
-                        if not scope_dead:
-                            return compact(
-                                "task", ok=False, task=tid, state="unknown",
-                                summary=f"refused: scope {att['scope_unit']} termination unverified; lease kept indeterminate",
+                    if a["pid"] and is_process_alive(a["pid"], a["birth"]):
+                        kill_pid_tree(a["pid"], a["birth"], scope_unit=a["scope_unit"])
+                        if is_process_alive(a["pid"], a["birth"]):
+                            return compact("task", ok=False, task=tid, state="unknown", summary=f"refused: child process for t-{tid} is still alive")
+                    if a["scope_unit"] and sys.platform == "linux":
+                        if not prior_boot:
+                            scope_dead = stop_scope_unit(a["scope_unit"]) or verify_descendants_dead(
+                                a["pid"], a["birth"], scope_unit=a["scope_unit"]
                             )
-                    elif att["scope_unit"]:
-                        stop_scope_unit(att["scope_unit"])
+                            if not scope_dead:
+                                return compact(
+                                    "task", ok=False, task=tid, state="unknown",
+                                    summary=f"refused: scope {a['scope_unit']} termination unverified; lease kept indeterminate",
+                                )
+                    elif a["scope_unit"]:
+                        stop_scope_unit(a["scope_unit"])
+                att = atts[0] if atts else None
                 new_st = "queued" if args.get("requeue") else "held"
                 with store.tx() as conn:
                     tr_cur = conn.execute("SELECT state FROM task WHERE id = ?", (tid,)).fetchone()
                     if not tr_cur or tr_cur["state"] != "unknown":
                         return compact("task", ok=False, task=tid, state=str(tr_cur["state"]) if tr_cur else None,
                                        summary=f"t-{tid} is no longer unknown")
-                    if att and (att["ended"] is None or att["launch_state"] == "spawning"):
-                        conn.execute(
-                            "UPDATE attempt SET ended = COALESCE(ended, ?), "
-                            "launch_state = CASE WHEN launch_state = 'spawning' THEN 'aborted' ELSE launch_state END "
-                            "WHERE id = ?",
-                            (now_ms(), int(att["id"])),
-                        )
+                    for a in atts:
+                        if a["ended"] is None or a["launch_state"] == "spawning":
+                            conn.execute(
+                                "UPDATE attempt SET ended = COALESCE(ended, ?), "
+                                "launch_state = CASE WHEN launch_state = 'spawning' THEN 'aborted' ELSE launch_state END "
+                                "WHERE id = ?",
+                                (now_ms(), int(a["id"])),
+                            )
                     conn.execute(
                         "DELETE FROM lease WHERE holder IN (SELECT id FROM attempt WHERE task = ?)", (tid,)
                     )
@@ -1060,6 +1114,11 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                 known_d, lines_d = dirty_status_checked(wt) if (wt and wt.exists()) else (True, [])
                 d_files = len(lines_d) if known_d else int(trow.get("dirty_files") or 0)
                 if aid is None:
+                    if want_fresh or want_resume:
+                        with store.tx() as conn:
+                            unres = _unresolved_task_reason(conn, tid)
+                            if unres:
+                                return compact("task", ok=False, task=tid, state=trow["state"], summary=f"refused: {unres}")
                     if want_fresh:
                         def _clear_f(sp: dict[str, Any]) -> None:
                             sp.pop("resume", None)
@@ -1168,6 +1227,10 @@ def dispatch_verb(verb: str, args: dict[str, Any], *, state_root: Path | None = 
                         sp["paid_consent_once"] = True
                         conn.execute("UPDATE task SET spec_json = ? WHERE id = ?", (json.dumps(sp), tid))
                 if args.get("requeue") or args.get("approve_once"):
+                    with store.tx() as conn:
+                        unres = _unresolved_task_reason(conn, tid)
+                        if unres:
+                            return compact("task", ok=False, task=tid, state=trow["state"], summary=f"refused requeue: {unres}")
                     new_st = _set_state_if_not_cancelled(store, tid, "queued", reason=f"ruling#{rev}")
                 else:
                     with store.tx() as conn:

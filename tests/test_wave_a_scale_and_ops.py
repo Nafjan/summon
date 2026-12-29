@@ -301,7 +301,7 @@ def test_wave_a3_merge_claim_and_manual_reconcile(tmp_path: Path) -> None:
         assert mg["ok"] is True and st.get_task(tid)["state"] == "done"
         assert st.query_one("SELECT 1 FROM lease WHERE resource = ?", (f"merge:{tid}",)) is None
 
-        # Manual reconcile refuses live supervisor, succeeds when dead & aborts spawning attempt
+        # Manual reconcile refuses live supervisor AND refuses unsettled pre-PID scope_unit after supervisor dies
         t_rec = st.add_task({"title": "unk", "prompt": "p", "cwd": str(repo)})
         sup_live = process_birth_token(os.getpid())
         aid_rec = int(st._conn.execute(
@@ -315,14 +315,24 @@ def test_wave_a3_merge_claim_and_manual_reconcile(tmp_path: Path) -> None:
 
         st._conn.execute("UPDATE attempt SET supervisor = 'dead:999999' WHERE id = ?", (aid_rec,))
         st._conn.commit()
-        ok_rec = dispatch_verb("task", {"action": "reconcile", "title": str(t_rec), "requeue": True, "cwd": str(repo)}, state_root=sr)
+        ref_pre = dispatch_verb("task", {"action": "reconcile", "title": str(t_rec), "requeue": True, "cwd": str(repo)}, state_root=sr)
+        assert ref_pre["ok"] is False and ref_pre["state"] == "unknown"
+        assert st.query_one("SELECT 1 FROM lease WHERE resource = 'wt:rec'") is not None
+
+        # Settled dead attempt with no lingering scope_unit reconciles cleanly
+        t_rec_ok = st.add_task({"title": "unk_ok", "prompt": "p", "cwd": str(repo)})
+        aid_rec_ok = int(st._conn.execute(
+            "INSERT INTO attempt(task, account, started, ended, supervisor, scope_unit, launch_state) VALUES (?, 'a1', 1, 2, 'dead:999998', NULL, 'running')",
+            (t_rec_ok,),
+        ).lastrowid)
+        st.set_task_state(t_rec_ok, "unknown")
+        acquire_lease(st, "wt:rec_ok", aid_rec_ok)
+        ok_rec = dispatch_verb("task", {"action": "reconcile", "title": str(t_rec_ok), "requeue": True, "cwd": str(repo)}, state_root=sr)
         assert ok_rec["ok"] is True and ok_rec["state"] == "queued"
-        arow = st.query_one("SELECT ended, launch_state FROM attempt WHERE id = ?", (aid_rec,))
-        assert arow["ended"] is not None and arow["launch_state"] == "aborted"
-        assert st.query_one("SELECT 1 FROM lease WHERE resource = 'wt:rec'") is None
-        ev = st.query_one("SELECT data_json FROM event WHERE task = ? AND kind = 'task.reconciled' ORDER BY seq DESC LIMIT 1", (t_rec,))
+        assert st.query_one("SELECT 1 FROM lease WHERE resource = 'wt:rec_ok'") is None
+        ev = st.query_one("SELECT data_json FROM event WHERE task = ? AND kind = 'task.reconciled' ORDER BY seq DESC LIMIT 1", (t_rec_ok,))
         ev_data = json.loads(ev["data_json"])
-        assert ev_data["launch_state"] in ("spawning", "aborted") and ev_data["scope_unit"] == "summon-rec.scope"
+        assert ev_data["launch_state"] == "running" and ev_data["attempt_id"] == aid_rec_ok
 
 
 def test_wave_a3_blocked_head_wave_refill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -751,6 +761,106 @@ def test_wave_a4_pinned_merge_claim_and_reconcile_refusal(tmp_path: Path) -> Non
             r3 = dispatch_verb("task", {"action": "reconcile", "title": str(t3), "requeue": True, "cwd": str(repo)}, state_root=sr)
         assert r3["ok"] is False and r3["state"] == "unknown"
         assert st.query_one("SELECT 1 FROM lease WHERE resource = 'wt:unksc'") is not None
+
+
+def test_wave_a5_unresolved_requeue_pre_pid_reconcile_and_repo_bound_merge_claim(tmp_path: Path) -> None:
+    from summon_core.capacity import admit_and_reserve
+    from summon_core.contract import dispatch_verb
+    from summon_core.gate import _repo_common_dir, reconcile_merge_claim
+    from summon_core.lease import FAR_FUTURE_MS
+
+    repo1 = tmp_path / "r1"
+    repo2 = tmp_path / "r2"
+    nogit = tmp_path / "nogit"
+    for d in (repo1, repo2, nogit):
+        d.mkdir()
+    for r in (repo1, repo2):
+        subprocess.run(["git", "init", "-b", "main", "-q"], cwd=r, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=r, check=True)
+        subprocess.run(["git", "config", "user.name", "t"], cwd=r, check=True)
+        (r / "a.txt").write_text("v1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=r, check=True)
+        subprocess.run(["git", "commit", "-qm", "init"], cwd=r, check=True)
+    old_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo1, text=True).strip()
+    subprocess.run(["git", "checkout", "-qb", "feat"], cwd=repo1, check=True)
+    (repo1 / "a.txt").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo1, check=True)
+    subprocess.run(["git", "commit", "-qm", "feat"], cwd=repo1, check=True)
+    new_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo1, text=True).strip()
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=repo1, check=True)
+    subprocess.run(["git", "update-ref", "refs/heads/main", new_sha, old_sha], cwd=repo1, check=True)
+
+    sr = tmp_path / "sr_a5"
+    with open_store(sr) as st:
+        st.upsert_account("a1", "claude", "default:claude", slots=1, auth="authenticated")
+
+        # 1. Pre-PID launch with scope_unit refuses reconcile on same boot, allows after reboot
+        t_pre = st.add_task({"title": "pre", "prompt": "p", "cwd": str(repo1)})
+        aid_pre = int(st._conn.execute(
+            "INSERT INTO attempt(task, account, started, ended, supervisor, scope_unit, launch_state) "
+            "VALUES (?, 'a1', 1, 2, 'linux:999:1:boot-A', 'summon-pre.scope', 'aborted')",
+            (t_pre,),
+        ).lastrowid)
+        st.set_task_state(t_pre, "unknown")
+        st._conn.execute("INSERT INTO lease(resource, holder, fence, expires, indeterminate) VALUES ('wt:pre', ?, 1, ?, 1)", (aid_pre, FAR_FUTURE_MS))
+        st._conn.commit()
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("summon_core.proc.sys.platform", "linux")
+            mp.setattr("summon_core.proc._linux_boot_id", lambda: "boot-A")
+            mp.setattr("summon_core.contract.sys.platform", "linux")
+            mp.setattr("summon_core.contract.is_process_alive", lambda pid, birth=None: False)
+            r_same = dispatch_verb("task", {"action": "reconcile", "title": str(t_pre), "requeue": True, "cwd": str(repo1)}, state_root=sr)
+            assert r_same["ok"] is False and r_same["state"] == "unknown"
+            assert st.query_one("SELECT 1 FROM lease WHERE resource = 'wt:pre'") is not None
+
+            st._conn.execute("UPDATE attempt SET supervisor = 'linux:999:1:boot-OLD' WHERE id = ?", (aid_pre,))
+            st._conn.commit()
+            r_boot = dispatch_verb("task", {"action": "reconcile", "title": str(t_pre), "requeue": True, "cwd": str(repo1)}, state_root=sr)
+            assert r_boot["ok"] is True and r_boot["state"] == "queued"
+            assert st.query_one("SELECT 1 FROM lease WHERE resource = 'wt:pre'") is None
+
+        # 2. Plain requeue, reply --requeue, stop --fresh, and admit_and_reserve refuse pinned session lease
+        t_pin = st.add_task({"title": "pinned", "prompt": "p", "cwd": str(repo1)})
+        aid_pin = int(st._conn.execute(
+            "INSERT INTO attempt(task, account, started, ended, error) VALUES (?, 'a1', 1, 2, 'cleanup_unverified')",
+            (t_pin,),
+        ).lastrowid)
+        st.set_task_state(t_pin, "unknown")
+        st._conn.execute("INSERT INTO lease(resource, holder, fence, expires, indeterminate) VALUES ('session:claude:s-pin', ?, 1, ?, 1)", (aid_pin, FAR_FUTURE_MS))
+        st._conn.commit()
+        assert dispatch_verb("task", {"action": "requeue", "title": str(t_pin), "cwd": str(repo1)}, state_root=sr)["ok"] is False
+        assert dispatch_verb("task", {"action": "reply", "title": str(t_pin), "prompt": "go", "requeue": True, "cwd": str(repo1)}, state_root=sr)["ok"] is False
+        assert dispatch_verb("task", {"action": "stop", "title": str(t_pin), "fresh": True, "cwd": str(repo1)}, state_root=sr)["ok"] is False
+        st._conn.execute("UPDATE task SET state = 'queued' WHERE id = ?", (t_pin,))
+        st._conn.commit()
+        dec, new_aid, _ = admit_and_reserve(st, t_pin, "dead:1", free_ram_mb=4096)
+        assert dec.action == "hold" and "indeterminate lease" in dec.reason and new_aid is None
+        assert st.get_task(t_pin)["state"] == "held"
+
+        # 3. Repo-bound merge claim never rolls back when called from non-Git or wrong repo
+        t_m = st.add_task({"title": "mb", "prompt": "p", "write": True, "cwd": str(repo1)})
+        aid_m = int(st._conn.execute("INSERT INTO attempt(task, account, head, ended, started) VALUES (?, 'a1', ?, 1, 1)", (t_m, new_sha)).lastrowid)
+        st.set_task_state(t_m, "ready", head=new_sha)
+        fm = st.append_event(
+            "merge.claim",
+            {
+                "ref_name": "refs/heads/main", "target_branch": "main",
+                "old_target": old_sha, "new_sha": new_sha, "supervisor": "dead:99999",
+                "repo_cwd": str(repo1.resolve()), "git_common_dir": _repo_common_dir(repo1),
+            },
+            task_id=t_m,
+        )
+        st._conn.execute("INSERT INTO lease(resource, holder, fence, expires, indeterminate) VALUES (?, ?, ?, ?, 1)", (f"merge:{t_m}", aid_m, fm, FAR_FUTURE_MS))
+        st._conn.commit()
+        assert reconcile_merge_claim(st, t_m, nogit) == "unknown"
+        assert reconcile_merge_claim(st, t_m, repo2) == "unknown"
+        mg_bad = merge_gate(st, t_m, nogit, sr, target_branch="main")
+        assert mg_bad["ok"] is False
+        assert st.query_one("SELECT 1 FROM lease WHERE resource = ?", (f"merge:{t_m}",)) is not None
+        assert st.get_task(t_m)["state"] == "ready"
+        assert reconcile_merge_claim(st, t_m, repo1) == "committed"
+        assert st.get_task(t_m)["state"] == "done"
+        assert st.query_one("SELECT 1 FROM lease WHERE resource = ?", (f"merge:{t_m}",)) is None
 
 
 

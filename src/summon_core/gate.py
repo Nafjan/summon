@@ -138,17 +138,33 @@ def verify_independence(
     return True, f"independent ({maker['vendor']} != {reader['vendor']})"
 
 
-def _ref_contains(repo_cwd: Path, ref_name: str, target_sha: str) -> bool:
-    cur = _git(["rev-parse", ref_name], repo_cwd, check=False).stdout.strip()
-    if not cur:
-        return False
+def _repo_common_dir(cwd: Path) -> str | None:
+    p = _git(["rev-parse", "--git-common-dir"], cwd, check=False)
+    if p.returncode != 0 or not p.stdout.strip():
+        return None
+    raw = Path(p.stdout.strip())
+    return str((raw if raw.is_absolute() else (cwd / raw)).resolve())
+
+
+def _ref_outcome(repo_cwd: Path, ref_name: str, target_sha: str) -> str:
+    """Return 'committed', 'absent', or 'unknown' without treating failed Git reads as rollback."""
+    rev = _git(["rev-parse", "--verify", "--quiet", ref_name], repo_cwd, check=False)
+    if rev.returncode != 0 or not rev.stdout.strip():
+        return "unknown"
+    cur = rev.stdout.strip()
     if cur == target_sha:
-        return True
-    return _git(["merge-base", "--is-ancestor", target_sha, cur], repo_cwd, check=False).returncode == 0
+        return "committed"
+    anc = _git(["merge-base", "--is-ancestor", target_sha, cur], repo_cwd, check=False)
+    if anc.returncode == 0:
+        return "committed"
+    if anc.returncode == 1:
+        obj = _git(["cat-file", "-e", f"{target_sha}^{{commit}}"], repo_cwd, check=False)
+        return "absent" if obj.returncode == 0 else "unknown"
+    return "unknown"
 
 
 def reconcile_merge_claim(store: Store, task_id: int, repo_cwd: Path) -> str | None:
-    """Reconcile a stranded merge:<task_id> claim against the actual Git ref once merger exits."""
+    """Reconcile a stranded merge:<task_id> claim against the original repo's Git ref once merger exits."""
     merge_res = f"merge:{int(task_id)}"
     lease_row = store.query_one("SELECT holder, fence FROM lease WHERE resource = ?", (merge_res,))
     if lease_row is None:
@@ -172,7 +188,14 @@ def reconcile_merge_claim(store: Store, task_id: int, repo_cwd: Path) -> str | N
     target_branch = meta.get("target_branch") or "target"
     if not ref_name or not new_sha:
         return "active"
-    landed = _ref_contains(repo_cwd, str(ref_name), str(new_sha))
+    expected_gdir = meta.get("git_common_dir")
+    caller_gdir = _repo_common_dir(repo_cwd)
+    if caller_gdir is None or (expected_gdir and caller_gdir != expected_gdir):
+        return "unknown"
+    outcome = _ref_outcome(repo_cwd, str(ref_name), str(new_sha))
+    if outcome == "unknown":
+        return "unknown"
+    landed = outcome == "committed"
     with store.tx() as conn:
         if landed:
             conn.execute(
@@ -206,6 +229,11 @@ def merge_gate(
     mc_state = reconcile_merge_claim(store, task_id, repo_cwd)
     if mc_state == "active":
         return {"ok": False, "reason": "merge already in progress for this task"}
+    if mc_state == "unknown":
+        return {"ok": False, "reason": "stranded merge claim cannot be verified in this repository; reconcile in original repo"}
+    if mc_state == "committed":
+        done_t = store.get_task(task_id)
+        return {"ok": True, "head": done_t["head"] if done_t else None, "target": target_branch, "reconciled": True}
     task = store.get_task(task_id)
     if not task:
         return {"ok": False, "reason": f"task {task_id} not found"}
@@ -309,6 +337,8 @@ def merge_gate(
                     "old_target": old_target, "new_sha": new_sha,
                     "receipt_id": int(receipt["id"]), "ruling_rev": int(receipt["ruling_rev"] or 0),
                     "supervisor": merge_sup,
+                    "repo_cwd": str(repo_cwd.resolve()),
+                    "git_common_dir": _repo_common_dir(repo_cwd),
                 },
                 task_id=int(task_id), conn=conn,
             )
@@ -338,14 +368,17 @@ def merge_gate(
                 merge_released = True
         finally:
             if not merge_released and merge_fence is not None:
-                landed = _ref_contains(repo_cwd, ref_name, new_sha)
-                with store.tx() as conn:
-                    if landed:
+                outcome = _ref_outcome(repo_cwd, ref_name, new_sha)
+                if outcome == "committed":
+                    with store.tx() as conn:
                         conn.execute("UPDATE task SET state = 'done', head = ?, reason = ? WHERE id = ?",
                                      (new_sha, f"merged into {target_branch}", int(task_id)))
                         store.append_event("task.state", {"state": "done", "head": new_sha, "reason": f"merged into {target_branch}"},
                                            task_id=int(task_id), conn=conn)
-                    conn.execute("DELETE FROM lease WHERE resource = ? AND fence = ?", (merge_res, merge_fence))
+                        conn.execute("DELETE FROM lease WHERE resource = ? AND fence = ?", (merge_res, merge_fence))
+                elif outcome == "absent":
+                    with store.tx() as conn:
+                        conn.execute("DELETE FROM lease WHERE resource = ? AND fence = ?", (merge_res, merge_fence))
     finally:
         remove_worktree(repo_cwd, wt_path, force=True)
 

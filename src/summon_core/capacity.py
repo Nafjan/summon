@@ -364,6 +364,21 @@ def _task_block_reason(
         return ("hold", "MANUAL_REQUIRED: provider safety stop")
     if task.get("state") == "unknown":
         return ("hold", "MANUAL_REQUIRED: uncertain remote execution state")
+    tid = task.get("id")
+    if tid is not None:
+        pin = conn.execute(
+            "SELECT l.resource, a.id FROM lease l JOIN attempt a ON a.id = l.holder "
+            "WHERE a.task = ? AND l.indeterminate = 1 LIMIT 1",
+            (int(tid),),
+        ).fetchone()
+        if pin is not None:
+            return ("hold", f"MANUAL_REQUIRED: unresolved indeterminate lease {pin['resource']} on attempt#{pin['id']}")
+        open_att = conn.execute(
+            "SELECT id FROM attempt WHERE task = ? AND ended IS NULL LIMIT 1",
+            (int(tid),),
+        ).fetchone()
+        if open_att is not None:
+            return ("wait", f"attempt#{open_att['id']} still open")
     if spec.get("requires_paid") and not spec.get("paid_consent"):
         return ("hold", "MANUAL_REQUIRED: first paid spend requires explicit consent")
     if role not in ("review", "merge", "synth"):
