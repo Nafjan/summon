@@ -1,6 +1,14 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _isolate_host_accounts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Prevent host ~/.agents/summon-accounts.json from leaking into unit tests."""
+    monkeypatch.setenv("SUMMON_ACCOUNTS_FILE", str(tmp_path / "host-accounts-unused.json"))
 
 
 @pytest.fixture(autouse=True)

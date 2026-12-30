@@ -60,11 +60,42 @@ def test_codex_dual_window_and_inferred_honesty() -> None:
     assert wins[1].kind == "weekly" and wins[1].remaining_pct == 75.0
 
 
-def test_agy_served_vendor_and_honest_readonly_refusal() -> None:
+def test_agy_served_vendor_and_readonly_settings() -> None:
     ad = get_adapter("agy")
-    assert ad.supports_read_only is False
-    with pytest.raises(ValueError, match="no enforced read-only"):
-        ad.build_command(TurnRequest(prompt="hi", cwd=".", permission="read-only"))
+    assert ad.supports_read_only is True
+
+    ro = ad.build_command(TurnRequest(prompt="hi", cwd=".", permission="read-only"))
+    assert "--settings" in ro.argv
+    assert "--mode" not in ro.argv
+    assert "--dangerously-skip-permissions" not in ro.argv
+    assert ro.argv[-1] == "-p="
+    cfg = json.loads(ro.argv[ro.argv.index("--settings") + 1])
+    assert cfg["agentMode"] == ""
+    assert cfg["toolPermission"] == "request-review"
+    assert cfg["permissions"]["allow"] == []
+    assert cfg["permissions"]["ask"] == []
+    assert {"write_file(*)", "command(*)", "mcp(*)", "execute_url(*)", "read_url(*)"}.issubset(
+        set(cfg["permissions"]["deny"])
+    )
+
+    wr = ad.build_command(TurnRequest(prompt="hi", cwd=".", permission="write"))
+    assert wr.argv[wr.argv.index("--mode") + 1] == "auto"
+    assert "--settings" not in wr.argv
+    assert "--dangerously-skip-permissions" not in wr.argv
+
+    fl = ad.build_command(TurnRequest(prompt="hi", cwd=".", permission="full"))
+    assert fl.argv[fl.argv.index("--mode") + 1] == "accept-edits"
+    assert "--dangerously-skip-permissions" in fl.argv
+    assert "--settings" not in fl.argv
+
+    with pytest.raises(ValueError, match="unsupported agy permission tier"):
+        ad.build_command(TurnRequest(prompt="hi", cwd=".", permission="bogus"))
+
+    ev_err = ad.parse_event(json.dumps({
+        "event": "step_update",
+        "step_update": {"conversation_id": "c1", "step_type": "tool", "state": "ERROR", "tool_name": "write_file"},
+    }))
+    assert ev_err is not None and ev_err.kind == "tool_end" and ev_err.tool_name == "write_file"
 
     # If AGY serves Claude, vendor MUST be anthropic (not google)
     p_claude = ad.parse_output(json.dumps({"model": "claude-opus-5-5-high", "text": "PASS"}), "", 0)
@@ -72,6 +103,17 @@ def test_agy_served_vendor_and_honest_readonly_refusal() -> None:
 
     p_gem = ad.parse_output(json.dumps({"model": "gemini-4-neon-xhigh", "text": "PASS"}), "", 0)
     assert p_gem.served_vendor == "google"
+
+
+def test_agy_reauth_command_uses_login(tmp_path) -> None:
+    from summon_setup.accounts import add_account, format_reauth_command
+
+    acct_file = tmp_path / "accounts.json"
+    add_account("agy-test", "agy", path=acct_file)
+    res = format_reauth_command("agy-test", path=acct_file)
+    assert res["ok"] is True
+    assert res["command"].endswith("agy login")
+    assert "auth login" not in res["command"]
 
 
 def test_opencode_hardened_env_and_canonical_vendor() -> None:

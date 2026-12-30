@@ -161,7 +161,7 @@ def check_accounts(
 _LOGIN_CMDS = {
     "claude": "claude auth login",
     "codex": "codex login",
-    "agy": "agy auth login",
+    "agy": "agy login",
     "opencode": "opencode auth login",
     "kimi": "kimi login",
 }

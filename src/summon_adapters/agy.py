@@ -55,9 +55,20 @@ def parse_agy_usage(stdout: str) -> list[QuotaWindow]:
     return windows
 
 
+_READ_ONLY_SETTINGS = json.dumps({
+    "agentMode": "",
+    "toolPermission": "request-review",
+    "permissions": {
+        "allow": [],
+        "ask": [],
+        "deny": ["write_file(*)", "command(*)", "mcp(*)", "execute_url(*)", "read_url(*)"],
+    },
+}, separators=(",", ":"))
+
+
 class AgyAdapter:
     name = "agy"
-    supports_read_only = False
+    supports_read_only = True
     isolation_level = "experimental"
     home_env_var = "USERPROFILE" if os.name == "nt" else "HOME"
     steer_mode = "next_turn"
@@ -66,20 +77,21 @@ class AgyAdapter:
         return json.dumps({"event": "user", "message": {"role": "user", "content": text}}) + "\n"
 
     def build_command(self, req: TurnRequest) -> TurnCommand:
-        if req.permission == "read-only":
-            raise ValueError("agy has no enforced read-only sandbox; use --write in isolated worktree")
         exe = shutil.which("agy") or "agy"
         model = validate_selector(req.model, "model")
         effort = validate_selector(req.effort, "effort")
         sid = validate_resume_ref(req.resume_ref)
-        argv = [
-            exe, "--input-format", "stream-json", "--output-format", "stream-json",
-            "--no-server", "--mode", "auto" if req.permission == "write" else "accept-edits",
-        ]
+        argv = [exe, "--input-format", "stream-json", "--output-format", "stream-json", "--no-server"]
+        if req.permission == "read-only":
+            argv.extend(["--settings", _READ_ONLY_SETTINGS])
+        elif req.permission == "write":
+            argv.extend(["--mode", "auto"])
+        elif req.permission == "full":
+            argv.extend(["--mode", "accept-edits", "--dangerously-skip-permissions"])
+        else:
+            raise ValueError(f"unsupported agy permission tier: {req.permission!r}")
         if sid:
             argv.extend(["--conversation", sid])
-        if req.permission == "full":
-            argv.append("--dangerously-skip-permissions")
         if model:
             argv.extend(["--model", model])
         if effort:
@@ -106,7 +118,7 @@ class AgyAdapter:
             step = ev["step_update"]
             sid = step.get("conversation_id")
             state = str(step.get("state") or "").upper()
-            if str(step.get("step_type")).lower() == "tool" and state in ("ACTIVE", "DONE"):
+            if str(step.get("step_type")).lower() == "tool" and state in ("ACTIVE", "DONE", "ERROR", "CANCELLED"):
                 return StreamEvent("tool_start" if state == "ACTIVE" else "tool_end",
                                    session_id=sid, tool_name=str(step.get("tool_name") or "tool"))
             return StreamEvent("text", session_id=sid, text=step.get("text_delta"))
