@@ -9,6 +9,12 @@ summon task add review --role review --after 1 --not-vendor anthropic --prompt-f
 summon run --all --max 8
 ```
 
+## When to Auto-Scale (Without Asking vs. Ask First)
+- **1 agent:** small/medium or tightly coupled edits in a few files.
+- **2–5 agents (auto):** genuinely disjoint slices, maker + independent reviewer, or multi-vendor council within existing quota and RAM.
+- **6–15 agents (auto only for clear batch tasks):** disjoint file ownership, executable `--check` per slice, `capacity` RAM headroom, and integration keeping up with WIP cap (`max_unread_results=10`).
+- **>15 agents / shared architecture / PAYG spend:** ask the user first before spawning.
+
 ## Key Invariants
 - **WIP backpressure:** Default `max_unread_results=10`. Makers wait while unread + reserved makers reach the cap; reviewers and mergers remain eligible so integration never starves.
 - **Aging fairness:** Queued priority rises +1 every 15 minutes waiting; every 4th slot picks the oldest ordinary job (`priority <= 0`).
