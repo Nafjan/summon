@@ -9,7 +9,7 @@ Complete ground-up rebuild of Summon as a dependency-free cross-vendor AI dispat
 ### Added
 - **Ring-isolated stdlib architecture** (Python 3.10+, zero runtime dependencies, hard CI budget `<= 13,000` LOC across 4 rings: `summon_core`, `summon_adapters`, `summon_setup`, `summon_surfaces`).
 - **6 core verbs** (`run`, `task`, `send`, `gate`, `capacity`, `status`) + **4 outer commands** (`setup`, `accounts`, `guide`, `mcp`).
-- **SQLite WAL single source of truth** (schema rev 5) storing tasks, attempts, messages, leases, gate receipts, claims, events, accounts, and clean operator/agent `dialogue`.
+- **SQLite single source of truth** (schema rev 5 — WAL with `synchronous=FULL` on eligible SQLite ≥ 3.51.3, `DELETE` fallback on older builds) storing tasks, attempts, messages, leases, gate receipts, claims, events, accounts, and clean operator/agent `dialogue`.
 - **OS process-tree containment**: Windows Job Objects, Linux `systemd-run --user --scope` with `/proc` death verification (fail-closed when containment is required), and POSIX process groups on macOS.
 - **6 built-in adapters + plugin entry points** (`summon.adapters`): `claude`, `codex`, `agy`, `opencode`, `kimi`, and `openai-compat`.
 - **Enforced read-only `agy`** via session-only `--settings` deny rules (`write_file(*)`, `command(*)`, `mcp(*)`, `execute_url(*)`, `read_url(*)`), leaving user settings untouched.

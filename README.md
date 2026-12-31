@@ -19,9 +19,9 @@
 
 ## Why Summon v4
 
-Summon v4 is a ground-up rebuild designed to scale cleanly from **one read-only question** to a **multi-vendor council** to **20–100+ OS-contained agent waves** — without inflating the calling agent's context window.
+Summon v4 is a ground-up rebuild designed to scale cleanly from **one read-only question** to a **multi-vendor council** to **parallel OS-contained agent waves** — without inflating the calling agent's context window.
 
-- **Store owns truth.** One local SQLite WAL database (`.summon/summon.db`, schema rev 5) tracks tasks, attempts, messages, leases, gate receipts, claims, events, accounts, and clean operator/agent `dialogue`.
+- **Store owns truth.** One local SQLite database (`.summon/summon.db`, schema rev 5 — WAL with `synchronous=FULL` on SQLite ≥ 3.51.3, `DELETE` fallback on older builds) tracks tasks, attempts, messages, leases, gate receipts, claims, events, accounts, and clean operator/agent `dialogue`.
 - **Runs, not residents.** Headless turns deliver prompts via stdin or `--prompt-file`, run inside OS process-tree containment (Windows Job Objects, Linux `systemd-run --user --scope`, POSIX process groups on macOS), and enforce silence clocks.
 - **Gate runs the check.** "Done" is an exit code recorded by Summon against an exact commit SHA — never agent prose.
 - **Integration sets the speed.** Atomic pre-dispatch WIP backpressure (`max_unread_results=10`) and aging fairness keep makers from outrunning review and merge.
