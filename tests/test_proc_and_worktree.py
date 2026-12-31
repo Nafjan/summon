@@ -76,14 +76,36 @@ def test_worktree_create_eol_and_safe_gc(tmp_path: Path) -> None:
 def test_darwin_pgid_has_living_ignores_zombies_and_fails_closed(monkeypatch) -> None:
     from summon_core import proc_darwin
 
+    seen_argvs: list[list[str]] = []
+
+    def _fake_ps(argv, *a, **k):
+        seen_argvs.append(list(argv))
+        return "  4242 Z+\n  9999 S+\n"
+
     monkeypatch.setattr(proc_darwin.sys, "platform", "darwin")
+    monkeypatch.setattr(proc_darwin.subprocess, "check_output", _fake_ps)
+    assert proc_darwin.pgid_has_living(4242) is False
+    assert proc_darwin.pgid_has_living(9999) is True
+    assert seen_argvs[0] == ["ps", "-ax", "-o", "pgid=", "-o", "stat="]
+
+    def _boom_cdll(*a, **k):
+        raise OSError("libproc unavailable")
+
+    monkeypatch.setattr(proc_darwin.ctypes, "CDLL", _boom_cdll)
     monkeypatch.setattr(
         proc_darwin.subprocess,
         "check_output",
-        lambda *a, **k: "  4242 Z+\n  9999 S+\n",
+        lambda argv, *a, **k: (seen_argvs.append(list(argv)), "Z+ Thu Dec 31 22:00:00 2026\n")[1],
     )
-    assert proc_darwin.pgid_has_living(4242) is False
-    assert proc_darwin.pgid_has_living(9999) is True
+    assert proc_darwin.process_birth_token(4242) is None
+    assert seen_argvs[-1] == ["ps", "-o", "stat=", "-o", "lstart=", "-p", "4242"]
+
+    monkeypatch.setattr(
+        proc_darwin.subprocess,
+        "check_output",
+        lambda argv, *a, **k: "S+ Thu Dec 31 22:00:00 2026\n",
+    )
+    assert proc_darwin.process_birth_token(9999) == "darwin-ps:9999:Thu Dec 31 22:00:00 2026"
 
     def _boom(*a, **k):
         raise OSError("ps unavailable")

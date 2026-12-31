@@ -538,9 +538,7 @@ def process_birth_token(pid: int) -> str | None:
     if sys.platform == "darwin":
         from summon_core import proc_darwin
 
-        tok = proc_darwin.process_birth_token(int(pid))
-        if tok is not None:
-            return tok
+        return proc_darwin.process_birth_token(int(pid))
     if os.path.exists(f"/proc/{pid}/stat"):
         try:
             txt = open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace").read()

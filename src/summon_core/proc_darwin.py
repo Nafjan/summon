@@ -14,7 +14,14 @@ def process_birth_token(pid: int) -> str | None:
         return None
     try:
         # PROC_PIDTBSDINFO = 3, struct proc_bsdinfo start time fields (pbi_start_tvsec/tvusec)
-        libproc = ctypes.CDLL("libproc.dylib")
+        try:
+            libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+        except OSError:
+            libproc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        libproc.proc_pidinfo.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int,
+        ]
+        libproc.proc_pidinfo.restype = ctypes.c_int
         buf = (ctypes.c_uint8 * 256)()
         ret = libproc.proc_pidinfo(int(pid), 3, ctypes.c_uint64(0), buf, ctypes.sizeof(buf))
         if ret >= 136:
@@ -32,10 +39,11 @@ def process_birth_token(pid: int) -> str | None:
         env["LC_ALL"] = "C"
         env["TZ"] = "UTC"
         out = subprocess.check_output(
-            ["ps", "-o", "stat=,lstart=", "-p", str(int(pid))],
+            ["ps", "-o", "stat=", "-o", "lstart=", "-p", str(int(pid))],
             env=env, text=True, stderr=subprocess.DEVNULL, timeout=3,
-        ).strip()
-        parts = out.split(None, 1)
+        )
+        first = next((ln.strip() for ln in out.splitlines() if ln.strip()), "")
+        parts = first.split(None, 1)
         if parts and parts[0].startswith("Z"):
             return None
         if len(parts) > 1 and parts[1].strip():
@@ -51,7 +59,7 @@ def pgid_has_living(pgid: int) -> bool:
         return True
     try:
         out = subprocess.check_output(
-            ["ps", "-axo", "pgid=,stat="],
+            ["ps", "-ax", "-o", "pgid=", "-o", "stat="],
             text=True, stderr=subprocess.DEVNULL, timeout=3,
         )
     except Exception:
