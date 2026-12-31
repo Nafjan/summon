@@ -580,16 +580,16 @@ def is_process_alive(pid: int | None, birth: str | None) -> bool:
 
 
 def _posix_pgid_alive(pgid: int) -> bool:
+    if sys.platform == "darwin":
+        from summon_core import proc_darwin
+
+        return bool(proc_darwin.pgid_has_living(pgid))
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
         return False
     except OSError:
         return True
-    if sys.platform == "darwin":
-        from summon_core import proc_darwin
-
-        return bool(proc_darwin.pgid_has_living(pgid))
     return True
 
 

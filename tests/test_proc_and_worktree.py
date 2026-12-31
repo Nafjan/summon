@@ -88,6 +88,17 @@ def test_darwin_pgid_has_living_ignores_zombies_and_fails_closed(monkeypatch) ->
     assert proc_darwin.pgid_has_living(9999) is True
     assert seen_argvs[0] == ["ps", "-ax", "-o", "pgid=", "-o", "stat="]
 
+    from summon_core import proc as proc_mod
+
+    monkeypatch.setattr(proc_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        proc_mod.os,
+        "killpg",
+        lambda *_a, **_k: (_ for _ in ()).throw(PermissionError("EPERM on zombie pgid")),
+        raising=False,
+    )
+    assert proc_mod._posix_pgid_alive(4242) is False
+
     def _boom_cdll(*a, **k):
         raise OSError("libproc unavailable")
 

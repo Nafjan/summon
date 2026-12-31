@@ -1056,27 +1056,7 @@ def test_wave_a7_readonly_pre_pid_no_lease_windows_scope_and_surviving_git_child
                     )
                     st._conn.execute("UPDATE lease SET fence = ? WHERE resource = ?", (f_sg2, f"merge:{t_sg}"))
                     st._conn.commit()
-                rc_final = reconcile_merge_claim(st, t_sg, repo)
-                if rc_final != "rolled_back":
-                    diag = {
-                        "rc": rc_final,
-                        "pid": sleeper.pid,
-                        "s_birth": s_birth,
-                        "cur_birth": process_birth_token(sleeper.pid),
-                        "poll": sleeper.poll(),
-                        "signaled": signaled_pgids,
-                    }
-                    if sys.platform == "darwin":
-                        from summon_core import proc_darwin
-                        diag["pg_living"] = proc_darwin.pgid_has_living(sleeper.pid)
-                        ps_r = subprocess.run(
-                            ["ps", "-o", "pid=", "-o", "pgid=", "-o", "stat=", "-o", "lstart=", "-p", str(sleeper.pid)],
-                            capture_output=True, text=True,
-                        )
-                        diag["ps_rc"] = ps_r.returncode
-                        diag["ps_out"] = ps_r.stdout.strip()
-                        diag["ps_err"] = ps_r.stderr.strip()
-                    pytest.fail(f"expected rolled_back: {diag!r}")
+                assert reconcile_merge_claim(st, t_sg, repo) == "rolled_back"
                 if orig_killpg is not None and hasattr(os, "getpgrp"):
                     assert os.getpgrp() not in signaled_pgids
             assert st.query_one("SELECT 1 FROM lease WHERE resource = ?", (f"merge:{t_sg}",)) is None
