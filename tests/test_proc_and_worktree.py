@@ -71,3 +71,22 @@ def test_worktree_create_eol_and_safe_gc(tmp_path: Path) -> None:
         res2 = gc_worktrees(repo, st, state)
         assert str(wt.resolve()) in res2["removed"]
         assert not wt.exists()
+
+
+def test_darwin_pgid_has_living_ignores_zombies_and_fails_closed(monkeypatch) -> None:
+    from summon_core import proc_darwin
+
+    monkeypatch.setattr(proc_darwin.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        proc_darwin.subprocess,
+        "check_output",
+        lambda *a, **k: "  4242 Z+\n  9999 S+\n",
+    )
+    assert proc_darwin.pgid_has_living(4242) is False
+    assert proc_darwin.pgid_has_living(9999) is True
+
+    def _boom(*a, **k):
+        raise OSError("ps unavailable")
+
+    monkeypatch.setattr(proc_darwin.subprocess, "check_output", _boom)
+    assert proc_darwin.pgid_has_living(4242) is True

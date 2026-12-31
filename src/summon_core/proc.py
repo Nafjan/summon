@@ -581,6 +581,20 @@ def is_process_alive(pid: int | None, birth: str | None) -> bool:
     return False
 
 
+def _posix_pgid_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    if sys.platform == "darwin":
+        from summon_core import proc_darwin
+
+        return bool(proc_darwin.pgid_has_living(pgid))
+    return True
+
+
 def kill_pid_tree(
     pid: int | None, birth: str | None, *, scope_unit: str | None = None, grace_s: float = 1.5,
 ) -> bool:
@@ -647,13 +661,7 @@ def kill_pid_tree(
         alive = is_process_alive(pid, birth)
         pg_alive = False
         if pgid == int(pid):
-            try:
-                os.killpg(pgid, 0)
-                pg_alive = True
-            except ProcessLookupError:
-                pg_alive = False
-            except OSError:
-                pg_alive = True
+            pg_alive = _posix_pgid_alive(pgid)
         if not alive and not pg_alive:
             return False if sys.platform == "linux" else True
         time.sleep(0.05)
@@ -663,13 +671,7 @@ def kill_pid_tree(
     if is_process_alive(pid, birth):
         return False
     if pgid == int(pid):
-        try:
-            os.killpg(pgid, 0)
-            return False
-        except ProcessLookupError:
-            return True
-        except OSError:
-            return False
+        return not _posix_pgid_alive(pgid)
     return True
 
 
@@ -703,12 +705,8 @@ def verify_descendants_dead(
     if process_birth_token(int(pid)) is not None:
         return False
     pgid = int(pid)
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
+    if not _posix_pgid_alive(pgid):
         return True
-    except OSError:
-        return False
     try:
         os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
@@ -717,12 +715,8 @@ def verify_descendants_dead(
         return False
     deadline = time.monotonic() + max(0.2, grace_s)
     while time.monotonic() < deadline:
-        try:
-            os.killpg(pgid, 0)
-        except ProcessLookupError:
+        if not _posix_pgid_alive(pgid):
             return True
-        except OSError:
-            return False
         time.sleep(0.05)
     try:
         os.killpg(pgid, signal.SIGKILL)
@@ -732,11 +726,7 @@ def verify_descendants_dead(
         return False
     kill_deadline = time.monotonic() + 0.3
     while time.monotonic() < kill_deadline:
-        try:
-            os.killpg(pgid, 0)
-        except ProcessLookupError:
+        if not _posix_pgid_alive(pgid):
             return True
-        except OSError:
-            return False
         time.sleep(0.05)
     return False

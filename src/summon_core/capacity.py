@@ -10,7 +10,10 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import tomllib
+try:
+    import tomllib
+except ImportError:  # Python 3.10 stdlib compatibility
+    tomllib = None  # type: ignore[assignment]
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -687,6 +690,55 @@ def _clean_model_token(raw: Any) -> str | None:
     return s
 
 
+def _parse_toml_top_level(text: str) -> dict[str, Any]:
+    """Parse top-level TOML keys using stdlib tomllib (3.11+) or minimal 3.10 fallback."""
+    if tomllib is not None:
+        return tomllib.loads(text)
+    out: dict[str, Any] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            break
+        if "=" not in line:
+            raise ValueError(f"invalid TOML line: {line!r}")
+        key, rhs = line.split("=", 1)
+        k = key.strip().strip('"').strip("'")
+        val = rhs.strip()
+        if not k or not val:
+            raise ValueError(f"invalid TOML entry: {line!r}")
+        if val.startswith('"'):
+            end = -1
+            esc = False
+            for i in range(1, len(val)):
+                ch = val[i]
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    end = i
+                    break
+            if end < 0:
+                raise ValueError(f"unterminated TOML string: {line!r}")
+            tail = val[end + 1:].strip()
+            if tail and not tail.startswith("#"):
+                raise ValueError(f"unexpected TOML trailing token: {line!r}")
+            out[k] = json.loads(val[:end + 1])
+        elif val.startswith("'"):
+            end = val.find("'", 1)
+            if end < 0:
+                raise ValueError(f"unterminated TOML literal string: {line!r}")
+            tail = val[end + 1:].strip()
+            if tail and not tail.startswith("#"):
+                raise ValueError(f"unexpected TOML trailing token: {line!r}")
+            out[k] = val[1:end]
+        else:
+            out[k] = val.split("#", 1)[0].strip()
+    return out
+
+
 def probe_cli_default_model(cli: str, account_home: str | None = None) -> dict[str, Any]:
     """Read only the non-secret CLI default model setting (0 tokens, never reads auth)."""
     cli_key = (cli or "").strip().lower()
@@ -723,7 +775,7 @@ def probe_cli_default_model(cli: str, account_home: str | None = None) -> dict[s
             continue
         try:
             if fmt == "toml":
-                data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+                data = _parse_toml_top_level(cfg_path.read_text(encoding="utf-8"))
             else:
                 data = json.loads(cfg_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
@@ -732,7 +784,7 @@ def probe_cli_default_model(cli: str, account_home: str | None = None) -> dict[s
                 model = _clean_model_token(data.get(k))
                 if model:
                     return {"model": model, "source": str(cfg_path)}
-        except (OSError, ValueError, TypeError, tomllib.TOMLDecodeError):
+        except (OSError, ValueError, TypeError):
             continue
     return {"model": None, "source": None}
 

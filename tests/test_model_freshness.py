@@ -223,3 +223,28 @@ def test_ci_gate_rejects_hardcoded_model_pin_in_skill_docs(tmp_path: Path) -> No
     assert any("gpt-6-astra" in e for e in errs)
     assert any("claude-opus-5" in e for e in errs)
     assert not any("clean.md" in e for e in errs)
+
+
+def test_probe_cli_default_model_py310_toml_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("summon_core.capacity.tomllib", None)
+
+    codex_dir = tmp_path / "codex310"
+    codex_dir.mkdir()
+    (codex_dir / "config.toml").write_text(
+        '# comment\nmodel = "gpt-6.3-astra" # inline\n[profiles.fast]\nmodel = "ignored"\n',
+        encoding="utf-8",
+    )
+    assert probe_cli_default_model("codex", str(codex_dir))["model"] == "gpt-6.3-astra"
+
+    kimi_dir = tmp_path / "kimi310"
+    kimi_dir.mkdir()
+    (kimi_dir / "config.toml").write_text(
+        "default_model = 'kimi-code/k3.1-pro' # single quoted\n",
+        encoding="utf-8",
+    )
+    assert probe_cli_default_model("kimi", str(kimi_dir))["model"] == "kimi-code/k3.1-pro"
+
+    bad_dir = tmp_path / "bad310"
+    bad_dir.mkdir()
+    (bad_dir / "config.toml").write_text('model = "unterminated\n', encoding="utf-8")
+    assert probe_cli_default_model("codex", str(bad_dir)) == {"model": None, "source": None}
