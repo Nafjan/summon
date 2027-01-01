@@ -445,7 +445,10 @@ def run_codex_app_server_turn(
                         if joined_msg:
                             last_dlg_ts = now_dlg
                             last_dlg_len = len(joined_msg)
-                            store.upsert_attempt_dialogue(task_id, attempt_id, joined_msg)
+                            try:
+                                store.upsert_attempt_dialogue(task_id, attempt_id, joined_msg)
+                            except Exception:
+                                pass
                 elif itype != "reasoning":
                     tracker.mark_tool_end(tool_id=iid or None, name=itype or None)
                     store.update_attempt_live(attempt_id, phase="tool" if tracker.open_tools else "thinking",
@@ -684,7 +687,10 @@ def run_codex_app_server_turn(
     joined = [item_completed[i] if i in item_completed else "".join(item_deltas.get(i, [])) for i in item_order]
     assistant_prose = "\n".join(s for s in joined if s).strip()
     if assistant_prose:
-        store.upsert_attempt_dialogue(task_id, attempt_id, assistant_prose)
+        try:
+            store.upsert_attempt_dialogue(task_id, attempt_id, assistant_prose)
+        except Exception:
+            pass
     full_text = assistant_prose or err_msg or "\n".join(list(stderr_buf)[-5:])
     exit_code = 0 if ok else 1
     final_model = turn_served_model or thread_default_model

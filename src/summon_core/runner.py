@@ -396,6 +396,13 @@ def _fail_early(store: Store, task_id: int, attempt_id: int | None, error_kind: 
             "spawned": False, "cleanup_verified": None, "contained": False, "uncontained_fallback": False}
 
 
+def _safe_upsert_dialogue(store: Store, task_id: int, attempt_id: int, text: str) -> None:
+    try:
+        store.upsert_attempt_dialogue(task_id, attempt_id, text)
+    except Exception:
+        pass
+
+
 def _pin_attempt_leases_indeterminate(store: Store, task_id: int, attempt_id: int, reason: str) -> None:
     with store.tx() as conn:
         cur = conn.execute(
@@ -740,7 +747,7 @@ def run_attempt(
                     if (now_t - last_dlg_ts) >= 5.0 and (live_text_len - last_dlg_flushed_len) >= 200:
                         last_dlg_ts = now_t
                         last_dlg_flushed_len = live_text_len
-                        store.upsert_attempt_dialogue(task_id, int(attempt_id), "".join(live_text_parts))
+                        _safe_upsert_dialogue(store, task_id, int(attempt_id), "".join(live_text_parts))
                     if (now_t - last_db_ts) >= 1.0:
                         last_db_ts = now_t
                         store.update_attempt_live(int(attempt_id), phase="thinking", last_event_at=now_ms())
@@ -892,7 +899,10 @@ def run_attempt(
             cleanup_verified, uncontained_fallback = _cleanup_policy()
             cleanup_fatal = bool(cp_spawned and (cleanup_verified is False) and (not uncontained_fallback))
             if cleanup_fatal:
-                _pin_attempt_leases_indeterminate(store, task_id, int(attempt_id), "stop_tree unverified")
+                try:
+                    _pin_attempt_leases_indeterminate(store, task_id, int(attempt_id), "stop_tree unverified")
+                except Exception:
+                    pass
             else:
                 _release_non_worktree_leases(store, int(attempt_id), release_worktree=release_worktree_lease, wt_resource=wt_resource)
 
@@ -921,40 +931,46 @@ def run_attempt(
     stderr_txt = err_chunks.getvalue().decode("utf-8", errors="replace")
     try:
         parsed = adapter.parse_output(stdout_txt, stderr_txt, exit_code)
-        dlg_text = (parsed.text or "").strip() or "".join(live_text_parts).strip()
-        if dlg_text:
-            store.upsert_attempt_dialogue(task_id, int(attempt_id), dlg_text)
         if parsed.session_id and not live_session_id:
             live_session_id = parsed.session_id
         if cp_spawned and not tree_stopped:
-            cv2, fb2 = _cleanup_policy(extra_session=bool(parsed.session_id))
+            cv2, fb2 = _cleanup_policy(extra_session=bool(live_session_id))
             cleanup_verified, uncontained_fallback = cv2, fb2
-            if (cv2 is False) and not fb2:
-                if parsed.session_id:
-                    acquire_lease(store, f"session:{adapter.name}:{parsed.session_id}", int(attempt_id))
+        dlg_text = ((parsed.text or "").strip() or "".join(live_text_parts).strip()) if parsed.ok else "".join(live_text_parts).strip()
+        if cp_spawned and not tree_stopped and (cleanup_verified is False) and not uncontained_fallback:
+            if live_session_id:
+                try:
+                    acquire_lease(store, f"session:{adapter.name}:{live_session_id}", int(attempt_id), indeterminate=True)
+                except Exception:
+                    pass
+            try:
                 _pin_attempt_leases_indeterminate(store, task_id, int(attempt_id), "uncontained launch with session")
-                err_k = parsed.error_kind or "cleanup_unverified"
-                _finalize_attempt(
-                    store, task_id, int(attempt_id), account["alias"],
-                    ok=False, served_model=parsed.served_model, served_vendor=parsed.served_vendor,
-                    proof=parsed.proof, error_kind=err_k,
-                    summary=parsed.summary or "uncontained launch with session; leases pinned indeterminate",
-                    exit_code=exit_code, usage=parsed.usage, session_id=parsed.session_id or live_session_id,
-                    effort_served=parsed.effort_served, rate_limits=parsed.rate_limits or observed_rates,
-                    cred_exp_ms=parsed.credential_expires_at_ms or observed_cred_exp,
-                    cli_name=account["cli"], spawned=True, cleanup_verified=False,
-                    contained=tree_contained, uncontained_fallback=False,
-                )
-                return {
-                    "ok": False, "attempt_id": attempt_id, "exit_code": exit_code,
-                    "error_kind": err_k,
-                    "summary": parsed.summary or "uncontained launch with session; leases pinned indeterminate",
-                    "served_model": parsed.served_model, "served_vendor": parsed.served_vendor,
-                    "proof": parsed.proof, "usage": parsed.usage, "log_path": str(log_path),
-                    "session_id": parsed.session_id or live_session_id, "effort_served": parsed.effort_served,
-                    "steer_mode": steer_mode, "spawned": True, "cleanup_verified": False,
-                    "contained": tree_contained, "uncontained_fallback": False,
-                }
+            except Exception:
+                pass
+            err_k = parsed.error_kind or "cleanup_unverified"
+            _finalize_attempt(
+                store, task_id, int(attempt_id), account["alias"],
+                ok=False, served_model=parsed.served_model, served_vendor=parsed.served_vendor,
+                proof=parsed.proof, error_kind=err_k,
+                summary=parsed.summary or "uncontained launch with session; leases pinned indeterminate",
+                exit_code=exit_code, usage=parsed.usage, session_id=live_session_id,
+                effort_served=parsed.effort_served, rate_limits=parsed.rate_limits or observed_rates,
+                cred_exp_ms=parsed.credential_expires_at_ms or observed_cred_exp,
+                cli_name=account["cli"], spawned=True, cleanup_verified=False,
+                contained=tree_contained, uncontained_fallback=False,
+            )
+            if dlg_text:
+                _safe_upsert_dialogue(store, task_id, int(attempt_id), dlg_text)
+            return {
+                "ok": False, "attempt_id": attempt_id, "exit_code": exit_code,
+                "error_kind": err_k,
+                "summary": parsed.summary or "uncontained launch with session; leases pinned indeterminate",
+                "served_model": parsed.served_model, "served_vendor": parsed.served_vendor,
+                "proof": parsed.proof, "usage": parsed.usage, "log_path": str(log_path),
+                "session_id": live_session_id, "effort_served": parsed.effort_served,
+                "steer_mode": steer_mode, "spawned": True, "cleanup_verified": False,
+                "contained": tree_contained, "uncontained_fallback": False,
+            }
         if canon_sid and parsed.session_id and parsed.session_id != canon_sid:
             _finalize_attempt(
                 store, task_id, int(attempt_id), account["alias"],
@@ -977,18 +993,20 @@ def run_attempt(
             store, task_id, int(attempt_id), account["alias"],
             ok=parsed.ok, served_model=parsed.served_model, served_vendor=parsed.served_vendor,
             proof=parsed.proof, error_kind=parsed.error_kind, summary=parsed.summary,
-            exit_code=exit_code, usage=parsed.usage, session_id=parsed.session_id or live_session_id,
+            exit_code=exit_code, usage=parsed.usage, session_id=live_session_id,
             effort_served=parsed.effort_served, rate_limits=parsed.rate_limits or observed_rates,
             cred_exp_ms=parsed.credential_expires_at_ms or observed_cred_exp, cli_name=account["cli"],
             spawned=cp_spawned, cleanup_verified=cleanup_verified,
             contained=(tree_contained if cp_spawned else False), uncontained_fallback=uncontained_fallback,
         )
+        if dlg_text:
+            _safe_upsert_dialogue(store, task_id, int(attempt_id), dlg_text)
         out_res = {
             "ok": parsed.ok, "attempt_id": attempt_id, "exit_code": exit_code,
             "error_kind": parsed.error_kind, "summary": parsed.summary, "full_text": parsed.text,
             "served_model": parsed.served_model, "served_vendor": parsed.served_vendor,
             "proof": parsed.proof, "usage": parsed.usage, "log_path": str(log_path),
-            "session_id": parsed.session_id or live_session_id, "effort_served": parsed.effort_served,
+            "session_id": live_session_id, "effort_served": parsed.effort_served,
             "steer_mode": steer_mode, "spawned": cp_spawned, "cleanup_verified": cleanup_verified,
             "contained": (tree_contained if cp_spawned else False), "uncontained_fallback": uncontained_fallback,
         }

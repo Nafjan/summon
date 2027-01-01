@@ -57,7 +57,7 @@ def _read_snapshot(state_root: Path, *, show_conversations: bool = False) -> dic
         }
     ts = now_ms()
     with open_store(state_root, read_only=True) as store:
-        lines = cockpit_lines(store)
+        lines = cockpit_lines(store, include_details=bool(show_conversations))
         last_ev = store.query_one("SELECT MAX(at) AS m FROM event")
         last_age_s = max(0, (ts - int(last_ev["m"])) // 1000) if (last_ev and last_ev["m"]) else None
         stalls = store.query_one(
@@ -107,21 +107,38 @@ def _read_snapshot(state_root: Path, *, show_conversations: bool = False) -> dic
                  WHEN 'queued' THEN 6 WHEN 'done' THEN 7 ELSE 8 END, id DESC LIMIT 100"""
         )
         tasks_out = []
+        _SAFE_WHY_PREFIXES = (
+            "check failed", "no --check", "blocked_on", "MANUAL_REQUIRED",
+            "gate receipt", "merged into", "cleanup_unverified", "containment_unavailable",
+            "cancelled", "interrupted",
+        )
+        _ERR_TOK_RE = re.compile(r"^[a-z0-9_.-]{1,40}$")
         for r in task_rows:
             rec = task_status_record(store, r)
             if not show_conversations:
                 spec = json.loads(r["spec_json"]) if r["spec_json"] else {}
                 rec["goal"] = str(spec.get("title") or f"task t-{int(r['id'])}")[:64]
+                raw_why = str(rec.get("why") or "")
+                att_e = store.query_one("SELECT error FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1", (int(r["id"]),))
+                err_tok = str(att_e["error"] or "") if att_e else ""
+                if err_tok and _ERR_TOK_RE.fullmatch(err_tok):
+                    rec["why"] = err_tok
+                elif raw_why.startswith(_SAFE_WHY_PREFIXES):
+                    rec["why"] = raw_why.split(":", 1)[0][:40]
+                else:
+                    rec.pop("why", None)
             tasks_out.append(rec)
         try:
             hotspots = failure_hotspots(store, window_min=60, limit=5)
+            if not show_conversations:
+                hotspots = [{**h, "error_sig": ""} for h in hotspots]
         except Exception:
             hotspots = []
         hold_rows = store.query(
             "SELECT id, kind, target, reason, until_ms FROM hold WHERE active = 1 AND (until_ms IS NULL OR until_ms > ?) ORDER BY id DESC LIMIT 20",
             (ts,),
         )
-        holds = [dict(h) for h in hold_rows]
+        holds = [dict(h) if show_conversations else {**dict(h), "reason": ""} for h in hold_rows]
         return {
             "schema": "summon.v2",
             "conversations_enabled": bool(show_conversations),

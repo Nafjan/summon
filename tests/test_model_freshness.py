@@ -248,3 +248,41 @@ def test_probe_cli_default_model_py310_toml_fallback(tmp_path: Path, monkeypatch
     bad_dir.mkdir()
     (bad_dir / "config.toml").write_text('model = "unterminated\n', encoding="utf-8")
     assert probe_cli_default_model("codex", str(bad_dir)) == {"model": None, "source": None}
+
+
+@pytest.mark.parametrize("use_fallback", [False, True])
+@pytest.mark.parametrize(
+    "toml_body,expected",
+    [
+        ('model = "demo-fast"\nnotify = [\n  "demo-notify",\n]\n', "demo-fast"),
+        ('notify = [\n  "demo-notify",\n]\nmodel = "demo-fast"\n', "demo-fast"),
+        ('model = false\n', None),
+    ],
+)
+def test_capacity_toml_multiline_and_non_string_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_fallback: bool, toml_body: str, expected: str | None,
+) -> None:
+    if use_fallback:
+        monkeypatch.setattr("summon_core.capacity.tomllib", None)
+    codex_dir = tmp_path / f"cx-{use_fallback}-{hash(toml_body) & 0xFFFF}"
+    codex_dir.mkdir()
+    (codex_dir / "config.toml").write_text(toml_body, encoding="utf-8")
+    reg = tmp_path / "accts.json"
+    reg.write_text(json.dumps({
+        "schema": "summon.accounts/v1",
+        "accounts": {
+            "cx": {
+                "alias": "cx", "cli": "codex", "home": str(codex_dir), "slots": 1,
+                "policy": {"pinned_model": "demo-slow", "pinned_at": "2026-12-28"},
+            }
+        },
+    }), encoding="utf-8")
+    monkeypatch.setenv("SUMMON_ACCOUNTS_FILE", str(reg))
+    cap = dispatch_verb("capacity", {"cwd": str(tmp_path)}, state_root=tmp_path / ".summon")
+    assert cap["ok"] is True
+    acct = {a["alias"]: a for a in cap["accounts"]}["cx"]
+    assert acct["cli_default_model"] == expected
+    if expected == "demo-fast":
+        assert any("model_override:" in w for w in acct["model_warnings"])
+    else:
+        assert not any("model_override:" in w for w in acct["model_warnings"])

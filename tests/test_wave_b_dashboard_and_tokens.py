@@ -233,3 +233,184 @@ def test_sparse_mcp_wire_and_grouped_fleet_failures(tmp_path: Path) -> None:
     ev_payload = json.loads(ev_call["result"]["content"][0]["text"])
     end_ev = [e for e in ev_payload["events"] if e["kind"] == "attempt.end"][-1]
     assert end_ev["data"]["cleanup_verified"] is None
+
+
+@pytest.mark.parametrize("fault_kind", ["dialogue_insert", "lease_insert", "pin_update"])
+def test_rejected_write_preserves_session_and_blocks_requeue_and_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault_kind: str,
+) -> None:
+    from summon_adapters.base import AuthStatus, ParsedTurn, TurnCommand, TurnRequest
+    from summon_core.capacity import admit_and_reserve
+    import summon_core.runner as runner_mod
+
+    sid = f"late-sess-{fault_kind}"
+
+    class _LateSessionStub:
+        name = "codex"
+        supports_read_only = True
+        isolation_level = "verified"
+        home_env_var = "CODEX_HOME"
+
+        def build_command(self, req: TurnRequest) -> TurnCommand:
+            return TurnCommand(argv=[sys.executable, "-c", "print('ok')"], env={}, stdin_text=None)
+
+        def parse_output(self, stdout: str, stderr: str, exit_code: int) -> ParsedTurn:
+            return ParsedTurn(ok=True, text="final prose", summary="ok", session_id=sid, proof="absent")
+
+        def probe_auth(self, account_home: str | None = None) -> AuthStatus:
+            return AuthStatus("authenticated", "ok")
+
+        def probe_quota(self, account_home: str | None = None) -> list:
+            return []
+
+    stub = _LateSessionStub()
+    orig_spawn = runner_mod.spawn_contained
+
+    def _uncontained_spawn(*a, **k):
+        cp = orig_spawn(*a, **k)
+        cp.contained = False
+        return cp
+
+    monkeypatch.setattr("summon_core.capacity.get_adapter", lambda _n: stub)
+    monkeypatch.setattr("summon_core.runner.get_adapter", lambda _n: stub)
+    monkeypatch.setattr(runner_mod, "spawn_contained", _uncontained_spawn)
+    monkeypatch.setattr(runner_mod, "stop_tree", lambda *_a, **_k: False)
+
+    sr = tmp_path / ".summon"
+    with open_store(sr) as st:
+        st.upsert_account("a1", "codex", "default:codex", slots=2, auth="authenticated")
+        tid = st.add_task({"title": "ro-fault", "prompt": "p", "cwd": str(tmp_path), "cli": "codex"})
+        if fault_kind == "dialogue_insert":
+            st._conn.execute(
+                "CREATE TRIGGER fail_dlg BEFORE INSERT ON dialogue WHEN NEW.role = 'assistant' "
+                "BEGIN SELECT RAISE(ABORT, 'dlg boom'); END"
+            )
+        elif fault_kind == "lease_insert":
+            st._conn.execute(
+                "CREATE TRIGGER fail_lease BEFORE INSERT ON lease "
+                "BEGIN SELECT RAISE(ABORT, 'lease boom'); END"
+            )
+        else:
+            st._conn.execute(
+                "CREATE TRIGGER fail_pin BEFORE UPDATE ON lease "
+                "BEGIN SELECT RAISE(ABORT, 'pin boom'); END"
+            )
+        st._conn.commit()
+        res = execute_task(st, tid, sr, repo_cwd=tmp_path)
+        assert res["state"] == "unknown"
+        assert res.get("resume_ref") == sid
+        att = st.query_one("SELECT resume_ref, phase FROM attempt WHERE task = ? ORDER BY id DESC LIMIT 1", (tid,))
+        assert att["resume_ref"] == sid and att["phase"] == "cleanup_unverified"
+        ev = st.query_one("SELECT data_json FROM event WHERE task = ? AND kind = 'attempt.end' ORDER BY seq DESC LIMIT 1", (tid,))
+        assert json.loads(ev["data_json"])["session_id"] == sid
+        rq = dispatch_verb("task", {"action": "requeue", "title": str(tid), "cwd": str(tmp_path)}, state_root=sr)
+        assert rq["ok"] is False
+        t2 = st.add_task({"title": "rival", "prompt": "p", "cwd": str(tmp_path), "cli": "codex", "resume_ref": sid})
+        dec, aid2, _ = admit_and_reserve(st, t2, "sup:1", lease_resource=f"session:codex:{sid}")
+        assert dec.action == "hold" and aid2 is None
+
+
+def test_dialogue_excludes_stderr_and_truncated_tool_events(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from summon_adapters.base import AuthStatus, ParsedTurn, StreamEvent, TurnCommand, TurnRequest
+
+    class _ErrStub:
+        name = "claude"
+        supports_read_only = True
+        isolation_level = "verified"
+        home_env_var = "CLAUDE_CONFIG_DIR"
+
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+
+        def build_command(self, req: TurnRequest) -> TurnCommand:
+            code = "import sys; sys.stderr.write('STDERR_NOISE\\n'); sys.exit(1)" if self.mode == "stderr" else "print('{\"tool\":\"dump\"}')"
+            return TurnCommand(argv=[sys.executable, "-c", code], env={}, stdin_text=None)
+
+        def parse_event(self, line: str) -> StreamEvent | None:
+            return StreamEvent("tool_start", tool_name="bash") if self.mode == "tool" else None
+
+        def parse_output(self, stdout: str, stderr: str, exit_code: int) -> ParsedTurn:
+            if self.mode == "stderr":
+                return ParsedTurn(ok=False, text=stderr.strip(), summary=stderr.strip(), error_kind="provider_error")
+            return ParsedTurn(ok=False, text=stdout.strip(), summary="missing result", error_kind="no_result_event")
+
+        def probe_auth(self, account_home: str | None = None) -> AuthStatus:
+            return AuthStatus("authenticated", "ok")
+
+        def probe_quota(self, account_home: str | None = None) -> list:
+            return []
+
+    sr = tmp_path / ".summon"
+    with open_store(sr) as st:
+        st.upsert_account("a1", "claude", "default:claude", slots=2, auth="authenticated")
+        for mode in ("stderr", "tool"):
+            stub = _ErrStub(mode)
+            monkeypatch.setattr("summon_core.capacity.get_adapter", lambda _n, s=stub: s)
+            monkeypatch.setattr("summon_core.runner.get_adapter", lambda _n, s=stub: s)
+            tid = st.add_task({"title": f"m-{mode}", "prompt": "hi", "cwd": str(tmp_path), "cli": "claude"})
+            execute_task(st, tid, sr, repo_cwd=tmp_path)
+            asst = [d for d in st.list_dialogue(tid) if d["role"] == "assistant"]
+            assert asst == []
+
+
+def test_ordinary_dashboard_hides_failed_answer_text(tmp_path: Path) -> None:
+    sr = tmp_path / ".summon"
+    leak = "SECRET_FAILED_ANSWER_BODY_999"
+    with open_store(sr) as st:
+        st.upsert_account("a1", "claude", "default:claude", slots=2, auth="authenticated")
+        tid = st.add_task({"title": "safe-title", "prompt": "p", "cwd": str(tmp_path), "cli": "claude"})
+        st.set_task_state(tid, "failed", reason=leak)
+        st._conn.execute(
+            "INSERT INTO attempt(task, account, started, ended, error, error_sig) VALUES (?, 'a1', 1, 2, 'provider_error', ?)",
+            (tid, leak),
+        )
+        st._conn.execute("INSERT INTO hold(kind, target, reason, active, created) VALUES ('cooldown', 'a1', ?, 1, 1)", (leak,))
+        st._conn.commit()
+    srv = build_server(sr, host="127.0.0.1", port=0, show_conversations=False)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/status.json", timeout=3) as r:
+            snap_txt = r.read().decode("utf-8")
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as r:
+            html_txt = r.read().decode("utf-8")
+        assert leak not in snap_txt and leak not in html_txt
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_expanded_secret_redaction_and_grouped_cap_and_posix_mode(tmp_path: Path) -> None:
+    import os
+    samples = {
+        "sk-ant-api03-abcdefghijklmnop": "sk-ant-",
+        "github_pat_11ABCDEF0123456789abcdefgh": "github_pat_",
+        "xoxb-1234567890-abcdef123456": "xoxb-",
+        "AIzaSyA1234567890abcdefghijk12345": "AIzaSyA",
+        "ya29.a0AfH6SMBx1234567890abcdef": "ya29.a0Af",
+        "AKIAIOSFODNN7EXAMPLE": "AKIAIOSF",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig1234567890ab": "eyJzdWIi",
+        "Basic dXNlcjpzZWNyZXRwYXNz": "dXNlcjpzZWNy",
+        "Bearer tok_abcdef1234567890": "tok_abcdef",
+        "https://alice:hunter2pw@example.com/repo": "hunter2pw",
+        "X-API-Key: my_custom_header_secret": "my_custom_header_secret",
+        "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCY": "wJalrXUtnFEMI",
+        "client_secret: \"my_oauth_secret_val\"": "my_oauth_secret_val",
+    }
+    for raw, needle in samples.items():
+        assert needle not in redact_secrets(raw), f"failed to redact {raw!r}"
+
+    sr = tmp_path / ".summon"
+    with open_store(sr) as st:
+        for g in range(12):
+            for i in range(4):
+                tid = st.add_task({"title": f"g{g}-{i}", "prompt": "p", "cwd": str(tmp_path)})
+                st.set_task_state(tid, "failed", reason=f"err_{g}")
+    res = dispatch_verb("status", {"cwd": str(tmp_path)}, state_root=sr)
+    assert res["ok"] is True
+    assert len(res["tasks"]) <= 25
+    assert res.get("failure_groups")
+
+    if os.name != "nt":
+        assert ((sr / "summon.db").stat().st_mode & 0o777) == 0o600

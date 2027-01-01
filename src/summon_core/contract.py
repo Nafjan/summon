@@ -515,8 +515,11 @@ def execute_task(
                                       worktree=str(run_cwd), dirty_files=len(lines_d) if known_d else task.get("dirty_files"))
 
         if str(spec.get("prompt") or "").strip():
-            if store.query_one("SELECT 1 FROM dialogue WHERE task = ? AND role = 'user'", (int(task_id),)) is None:
-                store.append_dialogue(task_id, "user", str(spec["prompt"]), attempt_id=attempt_id)
+            try:
+                if store.query_one("SELECT 1 FROM dialogue WHERE task = ? AND role = 'user'", (int(task_id),)) is None:
+                    store.append_dialogue(task_id, "user", str(spec["prompt"]), attempt_id=attempt_id)
+            except Exception:
+                pass
 
         res = run_attempt(
             store, task_id, account, prompt, run_cwd, logs_dir,
@@ -998,7 +1001,7 @@ def _group_fleet_failures(store: Store) -> list[dict[str, Any]]:
     return groups[:10]
 
 
-def cockpit_lines(store: Store) -> list[str]:
+def cockpit_lines(store: Store, *, include_details: bool = True) -> list[str]:
     ts = now_ms()
     seq = store.latest_event_seq()
     running = store.query("SELECT id FROM task WHERE state = 'running'")
@@ -1028,12 +1031,13 @@ def cockpit_lines(store: Store) -> list[str]:
     mem = probe_machine()["memory"]
     ram_txt = f"RAM {mem['free_mb']}MB free" if mem["free_mb"] is not None else "RAM unknown"
     head_line = f"running {len(running)} | needs you {len(decisions)} | overdue {len(overdue)} | oldest unread {wc['oldest_unread_min']} min | store event {seq}"
-    risk_detail = f" (first: t-{at_risk[0]['id']} {at_risk[0]['reason'] or 'date_moved'})" if at_risk else ""
+    risk_detail = (f" (first: t-{at_risk[0]['id']} {at_risk[0]['reason'] or 'date_moved'})" if include_details else "") if at_risk else ""
     if zero_elig:
         risk_detail += f" · eligible=0:{zero_elig}"
+    dec_detail = (f" (first: t-{decisions[0]['id']} {decisions[0]['reason']})" if include_details else "") if decisions else ""
     return [
         head_line,
-        f"DECISIONS  {len(decisions)} required" + (f" (first: t-{decisions[0]['id']} {decisions[0]['reason']})" if decisions else ""),
+        f"DECISIONS  {len(decisions)} required{dec_detail}",
         f"AT RISK    {len(at_risk)} failed/moved{risk_detail}",
         f"UNREAD     {wc['unread_and_reserved']}/10 · oldest {wc['oldest_unread_min']} min",
         f"CLAIMS     {stale_n} STALE · {ok_n} valid",
@@ -1434,7 +1438,10 @@ def _dispatch_verb_inner(verb: str, args: dict[str, Any], *, state_root: Path | 
                 except RuntimeError as exc:
                     return compact("task", ok=False, task=tid, summary=str(exc))
                 send_message(store, "operator", tid, body[:MAX_MESSAGE_CHARS])
-                store.append_dialogue(tid, "operator", body)
+                try:
+                    store.append_dialogue(tid, "operator", body)
+                except Exception:
+                    pass
                 if want_approve:
                     with store.tx() as conn:
                         raw_sp = conn.execute("SELECT spec_json FROM task WHERE id = ?", (tid,)).fetchone()
@@ -1527,10 +1534,16 @@ def _dispatch_verb_inner(verb: str, args: dict[str, Any], *, state_root: Path | 
                     else:
                         deliv, ok_s = "queued (pending pickup)", False
                     if ok_s:
-                        store.append_dialogue(tid, "operator", body, attempt_id=int(att["id"]))
+                        try:
+                            store.append_dialogue(tid, "operator", body, attempt_id=int(att["id"]))
+                        except Exception:
+                            pass
                     return compact("send", ok=ok_s, task=tid, summary=f"c{cid} -> t-{tid}: {deliv}", extra={"delivery": deliv, "control_id": cid})
             mid = send_message(store, sender, tid, body, due=args.get("due"))
-            store.append_dialogue(tid, "operator", body)
+            try:
+                store.append_dialogue(tid, "operator", body)
+            except Exception:
+                pass
             return compact("send", ok=True, task=tid, summary=f"m{mid} -> t-{tid}: waits for next turn", extra={"delivery": "waits for next turn"})
 
         if verb == "gate":
@@ -1649,6 +1662,8 @@ def _dispatch_verb_inner(verb: str, args: dict[str, Any], *, state_root: Path | 
                                 continue
                             seen_g[gk] = c + 1
                         t_recs.append(r_rec)
+                        if len(t_recs) >= 25:
+                            break
                 else:
                     t_recs = raw_recs[:25]
                 st_extra: dict[str, Any] = {"lines": lines, "unread_mail": len(unread), "store_event_seq": seq, "tasks": t_recs}

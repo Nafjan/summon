@@ -366,6 +366,17 @@ def atomic_write_text(path: Path, text: str, *, retries: int = 5) -> None:
             pass
 
 
+def _tighten_db_perms(db_path: Path) -> None:
+    if os.name == "nt" or str(db_path) == ":memory:":
+        return
+    for p in (db_path, db_path.with_name(db_path.name + "-wal"), db_path.with_name(db_path.name + "-shm")):
+        if p.exists():
+            try:
+                os.chmod(p, 0o600)
+            except OSError:
+                pass
+
+
 class Store:
     """Single-file SQLite store backing all Summon v4 runtime primitives."""
 
@@ -391,6 +402,7 @@ class Store:
             else:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 self._conn = sqlite3.connect(str(self.path), timeout=5.0, isolation_level=None, check_same_thread=False)
+                _tighten_db_perms(self.path)
         self._conn.row_factory = sqlite3.Row
         self._conn.create_function("summon_claim_digest", 5, self._sql_claim_digest)
         if not read_only:
@@ -426,6 +438,7 @@ class Store:
         cur.execute("PRAGMA synchronous=FULL")
         cur.execute("PRAGMA busy_timeout=5000")
         self._ensure_schema_and_migrate()
+        _tighten_db_perms(self.path)
 
     def _ensure_schema_and_migrate(self) -> None:
         """Serialized, versioned schema init/migration (zero write tx on steady-state opens)."""

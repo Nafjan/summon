@@ -7,10 +7,21 @@ import re
 _ANSI_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-z]")
 _PEM_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----")
 _SECRET_RE = re.compile(
-    r"sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|Bearer\s+[A-Za-z0-9._-]{16,}"
+    r"sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}"
+    r"|(?:rk|pk)_(?:live|test)_[A-Za-z0-9]{12,}"
+    r"|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}"
+    r"|AIza[0-9A-Za-z_-]{20,}|ya29\.[0-9A-Za-z._-]{16,}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,}"
+    r"|hf_[A-Za-z0-9]{16,}|npm_[A-Za-z0-9]{16,}|pypi-[A-Za-z0-9_-]{16,}|glpat-[A-Za-z0-9_-]{16,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r"|(?i:(?:Bearer|Basic|Token)\s+)[A-Za-z0-9._+/=-]{8,}"
+)
+_URL_CRED_RE = re.compile(r"([a-z][a-z0-9+.-]*://[^/\s:@]+:)([^/\s@]+)(@)", re.I)
+_HDR_SECRET_RE = re.compile(
+    r"(?i)\b(authorization|x-api-key|x-auth-token|cookie|set-cookie)(\s*:\s*)(?:(Bearer|Basic|Token)\s+)?([^\r\n;,]{6,})"
 )
 _KV_SECRET_RE = re.compile(
-    r"(?i)\b(api[_-]?key|token|secret|password)(\s*[:=]\s*)(['\"]?)([A-Za-z0-9._/-]{12,})\3"
+    r"(?i)\b([A-Za-z0-9_.-]*(?:api[_-]?key|secret[_-]?access[_-]?key|access[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|token|secret|password|passwd|pwd|credential))(\s*[:=]\s*)(['\"]?)([^\s'\"`,;]{6,})\3"
 )
 _FAIL_ANCHORS = ("FAILED", "FAIL ", "AssertionError", "Traceback", "Error:", "error[", "panic:", "Exception")
 _DIVIDERS = ("--- STDOUT ---", "--- STDERR ---")
@@ -26,8 +37,10 @@ def strip_ansi(text: str) -> str:
 
 
 def redact_secrets(text: str) -> str:
-    """Best-effort redaction of private keys, provider tokens, bearer headers, and key=value secrets."""
+    """Best-effort redaction of private keys, provider tokens, URL creds, auth headers, and key=value secrets."""
     s = _PEM_RE.sub("<redacted>", text or "")
+    s = _URL_CRED_RE.sub(r"\1<redacted>\3", s)
+    s = _HDR_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3) + ' ' if m.group(3) else ''}<redacted>", s)
     s = _SECRET_RE.sub("<redacted>", s)
     return _KV_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}<redacted>{m.group(3)}", s)
 

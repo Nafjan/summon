@@ -564,6 +564,15 @@ def is_process_alive(pid: int | None, birth: str | None) -> bool:
         return False
     if birth is not None and not _birth_matches_os(birth):
         return False
+    if sys.platform == "darwin":
+        from summon_core import proc_darwin
+
+        state, current = proc_darwin.probe_process(int(pid))
+        if state == "unavailable":
+            return True
+        if state == "dead" or current is None:
+            return False
+        return True if birth is None else (current == birth)
     current = process_birth_token(int(pid))
     if current is None:
         return False
@@ -700,7 +709,13 @@ def verify_descendants_dead(
                 except OSError:
                     pass
         return False
-    if process_birth_token(int(pid)) is not None:
+    if sys.platform == "darwin":
+        from summon_core import proc_darwin
+
+        state, _ = proc_darwin.probe_process(int(pid))
+        if state != "dead":
+            return False
+    elif process_birth_token(int(pid)) is not None:
         return False
     pgid = int(pid)
     if not _posix_pgid_alive(pgid):

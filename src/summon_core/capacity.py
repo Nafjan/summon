@@ -20,7 +20,10 @@ from pathlib import Path
 from typing import Any
 
 from summon_adapters import get_adapter
-from summon_core.lease import DEFAULT_MAX_UNREAD, acquire_lease, max_unread_wip, wip_counts
+from summon_core.lease import (
+    DEFAULT_MAX_UNREAD, _attempt_reconciled_in_events, acquire_lease,
+    max_unread_wip, unreconciled_resource_blocker, wip_counts,
+)
 from summon_core.store import Store, now_ms
 
 QUOTA_STALE_MS = 6 * 3600 * 1000
@@ -349,34 +352,7 @@ def _active_holds(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any]]]:
     return by_target
 
 
-def _attempt_event_reconciled(conn: sqlite3.Connection, tid: int, aid: int) -> bool:
-    rows = conn.execute(
-        "SELECT seq, data_json FROM event WHERE task = ? AND kind = 'task.reconciled' ORDER BY seq DESC",
-        (int(tid),),
-    ).fetchall()
-    if not rows:
-        return False
-    ev_row = conn.execute(
-        "SELECT COALESCE(max(seq), 0) AS s FROM event "
-        "WHERE task = ? AND kind IN ('attempt.start', 'attempt.end', 'attempt.reconciled_unknown') "
-        "AND CAST(json_extract(data_json, '$.attempt_id') AS INTEGER) = ?",
-        (int(tid), int(aid)),
-    ).fetchone()
-    att_seq = int(ev_row["s"] if ev_row else 0)
-    for r in rows:
-        rseq = int(r["seq"])
-        if att_seq > 0 and rseq <= att_seq:
-            continue
-        try:
-            d = json.loads(r["data_json"]) if r["data_json"] else {}
-        except ValueError:
-            d = {}
-        aids = d.get("attempt_ids")
-        if isinstance(aids, list) and any(x is not None and int(x) == int(aid) for x in aids):
-            return True
-        if d.get("attempt_id") is not None and int(d["attempt_id"]) == int(aid):
-            return True
-    return False
+_attempt_event_reconciled = _attempt_reconciled_in_events
 
 
 def unresolved_task_attempt_reason(conn: sqlite3.Connection, task_id: int) -> str | None:
@@ -627,6 +603,21 @@ def admit_and_reserve(
                 conn.execute("UPDATE task SET state = 'held', reason = ? WHERE id = ?", (decision.reason, int(task_id)))
             return decision, None, None
 
+        spec = task.get("spec") or {}
+        check_res: list[str] = []
+        if lease_resource:
+            check_res.append(lease_resource)
+        if spec.get("resume_ref") and decision.cli:
+            check_res.append(f"session:{decision.cli}:{spec['resume_ref']}")
+        if spec.get("write") and spec.get("cwd"):
+            check_res.append(f"worktree:{Path(str(spec['cwd'])).resolve()}")
+        for res_key in check_res:
+            blk = unreconciled_resource_blocker(conn, res_key)
+            if blk is not None:
+                hold_r = f"MANUAL_REQUIRED: {blk}"
+                conn.execute("UPDATE task SET state = 'held', reason = ? WHERE id = ?", (hold_r, int(task_id)))
+                return AdmissionDecision("hold", reason=hold_r), None, None
+
         cur = conn.execute(
             "INSERT INTO attempt(task, account, asked, supervisor, started) VALUES (?, ?, ?, ?, ?)",
             (int(task_id), decision.account, task["spec"].get("model"), supervisor, now_ms()),
@@ -690,12 +681,82 @@ def _clean_model_token(raw: Any) -> str | None:
     return s
 
 
+def _parse_toml_scalar(val: str) -> Any:
+    if val.startswith('"'):
+        end, esc = -1, False
+        for i in range(1, len(val)):
+            ch = val[i]
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                end = i
+                break
+        if end < 0:
+            raise ValueError(f"unterminated TOML string: {val!r}")
+        tail = val[end + 1:].strip()
+        if tail and not tail.startswith("#"):
+            raise ValueError(f"unexpected TOML trailing token: {val!r}")
+        return json.loads(val[:end + 1])
+    if val.startswith("'"):
+        end = val.find("'", 1)
+        if end < 0:
+            raise ValueError(f"unterminated TOML literal string: {val!r}")
+        tail = val[end + 1:].strip()
+        if tail and not tail.startswith("#"):
+            raise ValueError(f"unexpected TOML trailing token: {val!r}")
+        return val[1:end]
+    bare = val.split("#", 1)[0].strip()
+    if bare == "true":
+        return True
+    if bare == "false":
+        return False
+    if re.fullmatch(r"[+-]?[0-9_]+", bare):
+        return int(bare.replace("_", ""))
+    if re.fullmatch(r"[+-]?[0-9_]+\.[0-9_]+(?:[eE][+-]?[0-9_]+)?", bare):
+        return float(bare.replace("_", ""))
+    raise ValueError(f"unsupported TOML value: {val!r}")
+
+
+def _scan_toml_state(seg: str, depth: int, ml_q: str | None) -> tuple[int, str | None]:
+    i, in_q, esc = 0, None, False
+    while i < len(seg):
+        if ml_q is not None:
+            if ml_q == '"""' and seg[i] == "\\" and not esc:
+                esc = True
+            elif not esc and seg.startswith(ml_q, i):
+                ml_q, i = None, i + 2
+            else:
+                esc = False
+        elif in_q is not None:
+            esc = (in_q == '"' and seg[i] == "\\" and not esc)
+            if not esc and seg[i] == in_q:
+                in_q = None
+        elif seg.startswith('"""', i) or seg.startswith("'''", i):
+            ml_q, i = seg[i:i + 3], i + 2
+        elif seg[i] in ('"', "'"):
+            in_q = seg[i]
+        elif seg[i] == "#":
+            break
+        elif seg[i] in "[{":
+            depth += 1
+        elif seg[i] in "]}":
+            depth = max(0, depth - 1)
+        i += 1
+    return depth, ml_q
+
+
 def _parse_toml_top_level(text: str) -> dict[str, Any]:
     """Parse top-level TOML keys using stdlib tomllib (3.11+) or minimal 3.10 fallback."""
     if tomllib is not None:
         return tomllib.loads(text)
     out: dict[str, Any] = {}
-    for raw_line in text.splitlines():
+    depth, ml_q = 0, None
+    for raw_line in text.lstrip("\ufeff").splitlines():
+        if ml_q is not None or depth > 0:
+            depth, ml_q = _scan_toml_state(raw_line, depth, ml_q)
+            continue
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -704,38 +765,13 @@ def _parse_toml_top_level(text: str) -> dict[str, Any]:
         if "=" not in line:
             raise ValueError(f"invalid TOML line: {line!r}")
         key, rhs = line.split("=", 1)
-        k = key.strip().strip('"').strip("'")
-        val = rhs.strip()
+        k, val = key.strip().strip('"').strip("'"), rhs.strip()
         if not k or not val:
             raise ValueError(f"invalid TOML entry: {line!r}")
-        if val.startswith('"'):
-            end = -1
-            esc = False
-            for i in range(1, len(val)):
-                ch = val[i]
-                if esc:
-                    esc = False
-                elif ch == "\\":
-                    esc = True
-                elif ch == '"':
-                    end = i
-                    break
-            if end < 0:
-                raise ValueError(f"unterminated TOML string: {line!r}")
-            tail = val[end + 1:].strip()
-            if tail and not tail.startswith("#"):
-                raise ValueError(f"unexpected TOML trailing token: {line!r}")
-            out[k] = json.loads(val[:end + 1])
-        elif val.startswith("'"):
-            end = val.find("'", 1)
-            if end < 0:
-                raise ValueError(f"unterminated TOML literal string: {line!r}")
-            tail = val[end + 1:].strip()
-            if tail and not tail.startswith("#"):
-                raise ValueError(f"unexpected TOML trailing token: {line!r}")
-            out[k] = val[1:end]
-        else:
-            out[k] = val.split("#", 1)[0].strip()
+        if val.startswith(('"""', "'''", "[", "{")):
+            depth, ml_q = _scan_toml_state(val, 0, None)
+            continue
+        out[k] = _parse_toml_scalar(val)
     return out
 
 

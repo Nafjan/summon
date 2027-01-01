@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from pathlib import Path
 from typing import Any
 
 from summon_core.proc import birth_token_pid, is_process_alive, verify_descendants_dead
@@ -28,19 +29,110 @@ def _supervisor_alive(supervisor: str | None) -> bool:
     return bool(spid and is_process_alive(spid, supervisor))
 
 
+_UNREC_ERRORS = ("cleanup_unverified", "supervisor_crashed", "orphaned_process")
+
+
+def _attempt_reconciled_in_events(conn: sqlite3.Connection, task_id: int, attempt_id: int) -> bool:
+    rows = conn.execute(
+        "SELECT seq, data_json FROM event WHERE task = ? AND kind IN ('attempt.reconciled', 'task.reconciled') ORDER BY seq DESC",
+        (int(task_id),),
+    ).fetchall()
+    if not rows:
+        return False
+    ev_row = conn.execute(
+        "SELECT COALESCE(max(seq), 0) AS s FROM event WHERE task = ? "
+        "AND kind IN ('attempt.start', 'attempt.end', 'attempt.reconciled_unknown') "
+        "AND CAST(json_extract(data_json, '$.attempt_id') AS INTEGER) = ?",
+        (int(task_id), int(attempt_id)),
+    ).fetchone()
+    att_seq = int(ev_row["s"] if ev_row else 0)
+    for r in rows:
+        if att_seq > 0 and int(r["seq"]) <= att_seq:
+            continue
+        try:
+            d = json.loads(r["data_json"]) if r["data_json"] else {}
+        except ValueError:
+            d = {}
+        aids = d.get("attempt_ids")
+        if isinstance(aids, list) and any(x is not None and int(x) == int(attempt_id) for x in aids):
+            return True
+        if d.get("attempt_id") is not None and int(d["attempt_id"]) == int(attempt_id):
+            return True
+    return False
+
+
+def _is_unreconciled_attempt(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
+    ph = str(row["phase"] or "")
+    err = str(row["error"] or "")
+    if ph in ("cleanup_unverified", "uncertain") or (err in _UNREC_ERRORS and ph != "reconciled"):
+        return not _attempt_reconciled_in_events(conn, int(row["task"]), int(row["id"]))
+    return False
+
+
+def unreconciled_resource_blocker(
+    conn: sqlite3.Connection, resource: str, *, exclude_attempt_id: int | None = None,
+) -> str | None:
+    """Block conflicting session/worktree claims while an earlier attempt remains unreconciled."""
+    if not resource or not (resource.startswith("session:") or resource.startswith("worktree:")):
+        return None
+    rows = conn.execute(
+        """SELECT a.id, a.task, a.phase, a.error, a.resume_ref, ac.cli, t.worktree, t.session_json, t.spec_json
+           FROM attempt a JOIN task t ON t.id = a.task LEFT JOIN account ac ON ac.alias = a.account
+           WHERE a.phase IN ('cleanup_unverified', 'uncertain')
+              OR (a.error IN ('cleanup_unverified', 'supervisor_crashed', 'orphaned_process') AND COALESCE(a.phase, '') <> 'reconciled')
+           ORDER BY a.id DESC""",
+    ).fetchall()
+    if not rows:
+        return None
+    is_sess = resource.startswith("session:")
+    if is_sess:
+        parts = resource.split(":", 2)
+        if len(parts) < 3:
+            return None
+        tgt_cli, tgt_sid = parts[1], parts[2]
+    else:
+        tgt_wt = os.path.normcase(str(Path(resource[len("worktree:"):]).resolve()))
+    for r in rows:
+        aid = int(r["id"])
+        if (exclude_attempt_id is not None and aid == int(exclude_attempt_id)) or _attempt_reconciled_in_events(conn, int(r["task"]), aid):
+            continue
+        try:
+            spec = json.loads(r["spec_json"]) if r["spec_json"] else {}
+        except ValueError:
+            spec = {}
+        try:
+            sess = json.loads(r["session_json"]) if r["session_json"] else {}
+        except ValueError:
+            sess = {}
+        if is_sess:
+            r_cli = str(r["cli"] or sess.get("cli") or spec.get("cli") or "")
+            if r_cli == tgt_cli and tgt_sid in (r["resume_ref"], sess.get("session_id"), spec.get("resume_ref")):
+                return f"conflicting unreconciled attempt#{aid} on {resource} (reconcile t-{int(r['task'])} first)"
+        else:
+            cands = [r["worktree"]] + ([spec.get("cwd")] if spec.get("write") else [])
+            for cpath in cands:
+                if cpath and os.path.normcase(str(Path(str(cpath)).resolve())) == tgt_wt:
+                    return f"conflicting unreconciled attempt#{aid} on {resource} (reconcile t-{int(r['task'])} first)"
+    return None
+
+
 def acquire_lease(
     store: Store,
     resource: str,
     attempt_id: int,
     *,
     ttl_ms: int = DEFAULT_LEASE_TTL_MS,
+    indeterminate: bool = False,
     conn: sqlite3.Connection | None = None,
 ) -> int | None:
     """Acquire an exclusive fenced lease; never reclaims live or indeterminate locks."""
     def _do(c: sqlite3.Connection) -> int | None:
+        if unreconciled_resource_blocker(c, resource, exclude_attempt_id=int(attempt_id)) is not None:
+            return None
         ts = now_ms()
         row = c.execute(
             """SELECT l.holder, l.fence, l.expires, l.indeterminate,
+                      a.id, a.task, a.phase, a.error,
                       a.pid, a.birth, a.supervisor, a.ended, a.scope_unit, a.launch_state,
                       t.state AS task_state, t.spec_json
                FROM lease l
@@ -52,6 +144,8 @@ def acquire_lease(
         if row is not None and int(row["indeterminate"]) == 1:
             return None
         if row is not None and int(row["holder"]) != int(attempt_id):
+            if row["id"] is not None and _is_unreconciled_attempt(c, row):
+                return None
             if int(row["indeterminate"]) == 1 or int(row["expires"]) > ts:
                 return None
             if _supervisor_alive(row["supervisor"]):
@@ -65,13 +159,15 @@ def acquire_lease(
                 if not row["pid"] or not verify_descendants_dead(row["pid"], row["birth"], scope_unit=row["scope_unit"]):
                     return None
         fence = store.next_fence("lease.acquire", {"resource": resource, "attempt": attempt_id}, conn=c)
+        exp_ms = FAR_FUTURE_MS if indeterminate else (ts + max(1000, int(ttl_ms)))
+        ind_flag = 1 if indeterminate else 0
         c.execute(
             """INSERT INTO lease(resource, holder, fence, expires, indeterminate)
-               VALUES (?, ?, ?, ?, 0)
+               VALUES (?, ?, ?, ?, ?)
                ON CONFLICT(resource) DO UPDATE SET
                  holder=excluded.holder, fence=excluded.fence,
-                 expires=excluded.expires, indeterminate=0""",
-            (resource, int(attempt_id), fence, ts + max(1000, int(ttl_ms))),
+                 expires=excluded.expires, indeterminate=excluded.indeterminate""",
+            (resource, int(attempt_id), fence, exp_ms, ind_flag),
         )
         return fence
 

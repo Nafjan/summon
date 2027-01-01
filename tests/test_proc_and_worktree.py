@@ -102,19 +102,24 @@ def test_darwin_pgid_has_living_ignores_zombies_and_fails_closed(monkeypatch) ->
     def _boom_cdll(*a, **k):
         raise OSError("libproc unavailable")
 
+    import subprocess as sp
+
     monkeypatch.setattr(proc_darwin.ctypes, "CDLL", _boom_cdll)
     monkeypatch.setattr(
         proc_darwin.subprocess,
-        "check_output",
-        lambda argv, *a, **k: (seen_argvs.append(list(argv)), "Z+ Thu Dec 31 22:00:00 2026\n")[1],
+        "run",
+        lambda argv, *a, **k: (
+            seen_argvs.append(list(argv)),
+            sp.CompletedProcess(argv, 0, stdout="Z+ Thu Dec 31 22:00:00 2026\n", stderr=""),
+        )[1],
     )
     assert proc_darwin.process_birth_token(4242) is None
     assert seen_argvs[-1] == ["ps", "-o", "stat=", "-o", "lstart=", "-p", "4242"]
 
     monkeypatch.setattr(
         proc_darwin.subprocess,
-        "check_output",
-        lambda argv, *a, **k: "S+ Thu Dec 31 22:00:00 2026\n",
+        "run",
+        lambda argv, *a, **k: sp.CompletedProcess(argv, 0, stdout="S+ Thu Dec 31 22:00:00 2026\n", stderr=""),
     )
     assert proc_darwin.process_birth_token(9999) == "darwin-ps:9999:Thu Dec 31 22:00:00 2026"
 
@@ -123,3 +128,26 @@ def test_darwin_pgid_has_living_ignores_zombies_and_fails_closed(monkeypatch) ->
 
     monkeypatch.setattr(proc_darwin.subprocess, "check_output", _boom)
     assert proc_darwin.pgid_has_living(4242) is True
+
+
+def test_darwin_probe_unavailable_fails_closed(monkeypatch) -> None:
+    import subprocess as sp
+    from summon_core import proc as proc_mod
+    from summon_core import proc_darwin
+
+    monkeypatch.setattr(proc_darwin.sys, "platform", "darwin")
+    monkeypatch.setattr(proc_mod.sys, "platform", "darwin")
+    monkeypatch.setattr(proc_mod, "_NT", False)
+    monkeypatch.setattr(proc_darwin.ctypes, "CDLL", lambda *a, **k: (_ for _ in ()).throw(OSError("no libproc")))
+    monkeypatch.setattr(proc_darwin.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError("no ps")))
+    assert proc_darwin.probe_process(5555) == ("unavailable", None)
+    assert proc_mod.is_process_alive(5555, "darwin:5555:1.1") is True
+    assert proc_mod.verify_descendants_dead(5555, "darwin:5555:1.1") is False
+
+    monkeypatch.setattr(
+        proc_darwin.subprocess,
+        "run",
+        lambda *a, **k: sp.CompletedProcess(a[0], 1, stdout="", stderr=""),
+    )
+    assert proc_darwin.probe_process(5555) == ("dead", None)
+    assert proc_mod.is_process_alive(5555, "darwin:5555:1.1") is False
