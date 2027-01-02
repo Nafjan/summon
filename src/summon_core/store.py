@@ -366,13 +366,66 @@ def atomic_write_text(path: Path, text: str, *, retries: int = 5) -> None:
             pass
 
 
+def ensure_private_dir(path: Path) -> None:
+    """Create directory and restrict to owner-only (0700) on POSIX."""
+    path.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+
+
+def open_private_binary(path: Path):
+    """Open a binary file for writing with owner-only (0600) permissions on POSIX."""
+    ensure_private_dir(path.parent)
+    if os.name == "nt":
+        return path.open("wb")
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return os.fdopen(fd, "wb")
+
+
+def write_private_bytes(path: Path, data: bytes) -> None:
+    with open_private_binary(path) as fh:
+        fh.write(data)
+
+
+def dialogue_capture_enabled() -> bool:
+    """Control whether clean dialogue rows are stored (disable with SUMMON_STORE_DIALOGUE=0)."""
+    raw = os.environ.get("SUMMON_STORE_DIALOGUE", "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
 def _tighten_db_perms(db_path: Path) -> None:
     if os.name == "nt" or str(db_path) == ":memory:":
         return
+    try:
+        if db_path.parent.exists():
+            os.chmod(db_path.parent, 0o700)
+    except OSError:
+        pass
     for p in (db_path, db_path.with_name(db_path.name + "-wal"), db_path.with_name(db_path.name + "-shm")):
         if p.exists():
             try:
                 os.chmod(p, 0o600)
+            except OSError:
+                pass
+    for sub in ("logs", "w"):
+        sd = db_path.parent / sub
+        if sd.is_dir():
+            try:
+                os.chmod(sd, 0o700)
+            except OSError:
+                pass
+    logs_dir = db_path.parent / "logs"
+    if logs_dir.is_dir():
+        for lp in logs_dir.glob("*.log"):
+            try:
+                os.chmod(lp, 0o600)
             except OSError:
                 pass
 
@@ -400,7 +453,7 @@ class Store:
                 uri = self.path.as_uri() + "?mode=ro"
                 self._conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None, check_same_thread=False)
             else:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
+                ensure_private_dir(self.path.parent)
                 self._conn = sqlite3.connect(str(self.path), timeout=5.0, isolation_level=None, check_same_thread=False)
                 _tighten_db_perms(self.path)
         self._conn.row_factory = sqlite3.Row
@@ -955,6 +1008,8 @@ class Store:
     ) -> int | None:
         if role not in ("user", "operator", "assistant"):
             raise ValueError(f"invalid dialogue role: {role!r}")
+        if not dialogue_capture_enabled():
+            return None
         cleaned = clean_dialogue_text(text)
         if not cleaned:
             return None
@@ -976,6 +1031,8 @@ class Store:
     ) -> None:
         if role not in ("user", "operator", "assistant"):
             raise ValueError(f"invalid dialogue role: {role!r}")
+        if not dialogue_capture_enabled():
+            return
         cleaned = clean_dialogue_text(text)
         if not cleaned:
             return

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from summon_core.proc import run_flags
-from summon_core.store import Store
+from summon_core.store import Store, ensure_private_dir
 
 
 def _git(args: list[str], cwd: Path, *, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -121,7 +121,7 @@ def create_worktree(
         raise ValueError(f"case collisions in base tree: {', '.join(collisions[:3])}")
 
     wt_base = (state_root.resolve() / "w").resolve()
-    wt_base.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(wt_base)
     short = _short_id(label)
     wt_path = (wt_base / short).resolve()
     if wt_base not in wt_path.parents:

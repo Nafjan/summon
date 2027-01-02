@@ -16,7 +16,7 @@ from summon_adapters.base import QuotaWindow, TurnCommand, TurnRequest, canonica
 from summon_core.lease import acquire_lease
 from summon_core.liveness import LivenessTracker
 from summon_core.proc import ContainmentUnavailableError, close_job, make_scope_unit_hint, spawn_contained, stop_tree
-from summon_core.store import Store, now_ms
+from summon_core.store import Store, canonical_json, now_ms, open_private_binary
 
 _OK_TERMINAL = frozenset({"completed", "succeeded", "success"})
 MAX_RETAINED_BYTES = 16 * 1024 * 1024
@@ -117,7 +117,7 @@ def run_codex_app_server_turn(
         silence_timeout_s=silence_timeout_s,
         wall_timeout_s=wall_timeout_s,
     )
-    log_fh = log_path.open("wb")
+    log_fh = open_private_binary(log_path)
     stderr_buf: deque[str] = deque(maxlen=MAX_STDERR_LINES)
     observed_rates: list[QuotaWindow] = []
 
@@ -681,6 +681,17 @@ def run_codex_app_server_turn(
             early_res["error_kind"] = early_res.get("error_kind") or "cleanup_unverified"
         return early_res
     if cleanup_fatal:
+        with store.tx() as conn:
+            conn.execute(
+                "UPDATE attempt SET resume_ref = COALESCE(?, resume_ref), phase = 'cleanup_unverified', "
+                "error = COALESCE(error, 'cleanup_unverified') WHERE id = ?",
+                (thread_id, int(attempt_id)),
+            )
+            if thread_id:
+                trow_s = conn.execute("SELECT session_json FROM task WHERE id = ?", (int(task_id),)).fetchone()
+                prev_sj = json.loads(trow_s["session_json"]) if (trow_s and trow_s["session_json"]) else {}
+                srec = {**prev_sj, "account": req.account_alias, "session_id": thread_id, "cli": "codex"}
+                conn.execute("UPDATE task SET session_json = ? WHERE id = ?", (canonical_json(srec), int(task_id)))
         ok = False
         error_kind = error_kind or "cleanup_unverified"
         err_msg = err_msg or "process tree termination unverified; leases pinned indeterminate"

@@ -30,8 +30,10 @@ from summon_core.store import (
     Store,
     canonical_json,
     compute_claim_digest,
+    ensure_private_dir,
     now_ms,
     sha256_bytes,
+    write_private_bytes,
 )
 from summon_core.worktree import _git, create_worktree, git_head, is_clean, remove_worktree
 
@@ -69,7 +71,7 @@ def run_check(
         )
         pre_rev = int(pre_row["ruling_rev"] or 0) if pre_row else 0
 
-    logs_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(logs_dir)
     try:
         proc = subprocess.run(
             argv,
@@ -95,7 +97,7 @@ def run_check(
     log_sha = sha256_bytes(raw_bytes)
     ts = now_ms()
     log_path = logs_dir / f"gate-{attempt_id}-{stage}-{log_sha[:12]}.log"
-    log_path.write_bytes(raw_bytes)
+    write_private_bytes(log_path, raw_bytes)
     with store.tx() as conn:
         cur = conn.execute(
             """INSERT INTO gate_receipt(attempt, stage, sha, argv_json, exit_code, log_sha256, at, ruling_rev)

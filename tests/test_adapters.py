@@ -97,6 +97,20 @@ def test_agy_served_vendor_and_readonly_settings() -> None:
     }))
     assert ev_err is not None and ev_err.kind == "tool_end" and ev_err.tool_name == "write_file"
 
+    ev_no_type = ad.parse_event(json.dumps({
+        "event": "step_update",
+        "step_update": {"conversation_id": "c1", "state": "ERROR", "text_delta": "FAIL_NOISE"},
+    }))
+    assert ev_no_type is not None and ev_no_type.kind == "other" and ev_no_type.text is None
+
+    codex_ad = get_adapter("codex")
+    cx_ok = codex_ad.parse_output(
+        json.dumps({"type": "turn.completed", "status": "completed"}),
+        "STDERR_PROGRESS_NOISE",
+        0,
+    )
+    assert cx_ok.ok is True and cx_ok.text == ""
+
     # If AGY serves Claude, vendor MUST be anthropic (not google)
     p_claude = ad.parse_output(json.dumps({"model": "claude-opus-5-5-high", "text": "PASS"}), "", 0)
     assert p_claude.served_vendor == "anthropic" and p_claude.proof == "reported"

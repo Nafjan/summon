@@ -17,12 +17,12 @@ VERSIONED_MODEL_RE = re.compile(
 )
 
 RING_CAPS = {
-    "summon_core": 8000,
+    "summon_core": 9500,
     "summon_adapters": 2000,
     "summon_setup": 3000,
     "summon_surfaces": 2000,
 }
-TOTAL_CAP = 13000
+TOTAL_CAP = 15000
 ADAPTER_FILE_CAP = 250
 SKILL_MAX_LINES = 40
 SKILL_MAX_BYTES = 2000

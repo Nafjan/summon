@@ -118,10 +118,11 @@ class AgyAdapter:
             step = ev["step_update"]
             sid = step.get("conversation_id")
             state = str(step.get("state") or "").upper()
-            if str(step.get("step_type")).lower() == "tool" and state in ("ACTIVE", "DONE", "ERROR", "CANCELLED"):
+            stype = str(step.get("step_type") or "").lower()
+            if stype == "tool" and state in ("ACTIVE", "DONE", "ERROR", "CANCELLED"):
                 return StreamEvent("tool_start" if state == "ACTIVE" else "tool_end",
                                    session_id=sid, tool_name=str(step.get("tool_name") or "tool"))
-            if str(step.get("step_type") or "").lower() in ("", "agent_response"):
+            if stype == "agent_response" and state not in ("ERROR", "CANCELLED") and isinstance(step.get("text_delta"), str):
                 return StreamEvent("text", session_id=sid, text=step.get("text_delta"))
             return StreamEvent("other", session_id=sid)
         if ev.get("event") == "init" and isinstance(ev.get("init"), dict):
@@ -162,7 +163,7 @@ class AgyAdapter:
                 error = event
             elif event.kind == "result":
                 result = event
-            elif event.kind in ("text", "init", "tool_start", "tool_end"):
+            elif event.kind in ("text", "init", "tool_start", "tool_end", "other"):
                 result = None
         terminal = error or result
         text = (terminal.text or "") if terminal else ""

@@ -712,11 +712,64 @@ def _parse_toml_scalar(val: str) -> Any:
         return True
     if bare == "false":
         return False
+    if re.fullmatch(r"0x[0-9a-fA-F_]+", bare):
+        return int(bare.replace("_", ""), 16)
+    if re.fullmatch(r"0o[0-7_]+", bare):
+        return int(bare.replace("_", ""), 8)
+    if re.fullmatch(r"0b[01_]+", bare):
+        return int(bare.replace("_", ""), 2)
     if re.fullmatch(r"[+-]?[0-9_]+", bare):
         return int(bare.replace("_", ""))
     if re.fullmatch(r"[+-]?[0-9_]+\.[0-9_]+(?:[eE][+-]?[0-9_]+)?", bare):
         return float(bare.replace("_", ""))
     raise ValueError(f"unsupported TOML value: {val!r}")
+
+
+def _parse_toml_multiline(val: str, lines: list[str], idx: int) -> tuple[str, int]:
+    q = val[:3]
+    rest = val[3:]
+    parts: list[str] = []
+    first = True
+    while True:
+        i, esc = 0, False
+        while i < len(rest):
+            if q == '"""' and rest[i] == "\\" and not esc:
+                esc = True
+            elif not esc and rest.startswith(q, i):
+                tail = rest[i + 3:].strip()
+                if tail and not tail.startswith("#"):
+                    raise ValueError(f"unexpected TOML trailing token: {tail!r}")
+                parts.append(rest[:i])
+                raw_s = "\n".join(parts)
+                if q == '"""':
+                    buf: list[str] = []
+                    j = 0
+                    while j < len(raw_s):
+                        c = raw_s[j]
+                        if c == "\\" and j + 1 < len(raw_s):
+                            buf.append(raw_s[j : j + 2])
+                            j += 2
+                        elif c == '"':
+                            buf.append('\\"')
+                            j += 1
+                        elif c == "\n":
+                            buf.append("\\n")
+                            j += 1
+                        else:
+                            buf.append(c)
+                            j += 1
+                    return json.loads('"' + "".join(buf) + '"'), idx
+                return raw_s, idx
+            else:
+                esc = False
+            i += 1
+        if not (first and rest == ""):
+            parts.append(rest)
+        first = False
+        idx += 1
+        if idx >= len(lines):
+            raise ValueError("unterminated TOML multiline string")
+        rest = lines[idx]
 
 
 def _scan_toml_state(seg: str, depth: int, ml_q: str | None) -> tuple[int, str | None]:
@@ -752,13 +805,17 @@ def _parse_toml_top_level(text: str) -> dict[str, Any]:
     if tomllib is not None:
         return tomllib.loads(text)
     out: dict[str, Any] = {}
-    depth, ml_q = 0, None
-    for raw_line in text.lstrip("\ufeff").splitlines():
+    lines = text.lstrip("\ufeff").splitlines()
+    depth, ml_q, idx = 0, None, 0
+    while idx < len(lines):
+        raw_line = lines[idx]
         if ml_q is not None or depth > 0:
             depth, ml_q = _scan_toml_state(raw_line, depth, ml_q)
+            idx += 1
             continue
         line = raw_line.strip()
         if not line or line.startswith("#"):
+            idx += 1
             continue
         if line.startswith("["):
             break
@@ -768,10 +825,16 @@ def _parse_toml_top_level(text: str) -> dict[str, Any]:
         k, val = key.strip().strip('"').strip("'"), rhs.strip()
         if not k or not val:
             raise ValueError(f"invalid TOML entry: {line!r}")
-        if val.startswith(('"""', "'''", "[", "{")):
+        if val.startswith(('"""', "'''")):
+            out[k], idx = _parse_toml_multiline(val, lines, idx)
+            idx += 1
+            continue
+        if val.startswith(("[", "{")):
             depth, ml_q = _scan_toml_state(val, 0, None)
+            idx += 1
             continue
         out[k] = _parse_toml_scalar(val)
+        idx += 1
     return out
 
 

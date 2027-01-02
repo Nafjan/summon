@@ -31,7 +31,9 @@ from summon_core.proc import (
     is_process_alive, kill_pid_tree, make_scope_unit_hint, process_birth_token, spawn_contained,
     stop_scope_unit, stop_tree, verify_descendants_dead,
 )
-from summon_core.store import Store, canonical_json, now_ms
+from summon_core.store import (
+    Store, canonical_json, ensure_private_dir, now_ms, open_private_binary,
+)
 
 
 def _reconcile_attempt_tree_dead(r: Any) -> bool:
@@ -480,7 +482,7 @@ def run_attempt(
             "Linux user systemd manager unavailable (systemd-run --user --scope required for write, resumable, live-steer, or session tasks)",
         )
     wt_resource = f"worktree:{cwd.resolve()}" if permission != "read-only" else None
-    logs_dir.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(logs_dir)
     supervisor = process_birth_token(os.getpid())
 
     with store.tx() as conn:
@@ -639,7 +641,7 @@ def run_attempt(
                 store.mark_control(_cid, _st, _rsn)
 
     try:
-        log_fh = log_path.open("wb")
+        log_fh = open_private_binary(log_path)
         use_stdin = cmd.stdin_text is not None or cmd.keep_stdin_open
         root_tag = hashlib.sha256(str(store.path).encode("utf-8")).hexdigest()[:8]
         unit_hint = make_scope_unit_hint(root_tag, int(attempt_id))
@@ -938,6 +940,19 @@ def run_attempt(
             cleanup_verified, uncontained_fallback = cv2, fb2
         dlg_text = ((parsed.text or "").strip() or "".join(live_text_parts).strip()) if parsed.ok else "".join(live_text_parts).strip()
         if cp_spawned and not tree_stopped and (cleanup_verified is False) and not uncontained_fallback:
+            # Record session & unresolved cleanup atomically BEFORE any optional lease/pin/dialogue writes
+            # so concurrent connections immediately see the blocker even if lease writes fail or pause.
+            with store.tx() as conn:
+                conn.execute(
+                    "UPDATE attempt SET resume_ref = COALESCE(?, resume_ref), phase = 'cleanup_unverified', "
+                    "error = COALESCE(error, 'cleanup_unverified') WHERE id = ?",
+                    (live_session_id, int(attempt_id)),
+                )
+                if live_session_id:
+                    trow_s = conn.execute("SELECT session_json FROM task WHERE id = ?", (int(task_id),)).fetchone()
+                    prev_sj = json.loads(trow_s["session_json"]) if (trow_s and trow_s["session_json"]) else {}
+                    srec = {**prev_sj, "account": account["alias"], "session_id": live_session_id, "cli": adapter.name}
+                    conn.execute("UPDATE task SET session_json = ? WHERE id = ?", (canonical_json(srec), int(task_id)))
             if live_session_id:
                 try:
                     acquire_lease(store, f"session:{adapter.name}:{live_session_id}", int(attempt_id), indeterminate=True)

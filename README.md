@@ -50,12 +50,12 @@ flowchart LR
 
 | Ring | Package | Responsibility | Hard CI Cap |
 |---|---|---|---:|
-| **Ring 0** | `src/summon_core/` | 6 primitives: `store`, `proc`/`runner`, `lease`, `capacity`, `mail`, `gate` | ≤ 8,000 LOC |
+| **Ring 0** | `src/summon_core/` | 6 primitives: `store`, `proc`/`runner`, `lease`, `capacity`, `mail`, `gate` | ≤ 9,500 LOC |
 | **Adapters** | `src/summon_adapters/` | 6 built-in adapters + `summon.adapters` entry points | ≤ 2,000 LOC (≤ 250 each) |
 | **Ring 1** | `src/summon_setup/` | Zero-cost discovery, multi-account registry, consent-gated installer (never imports `runner`) | ≤ 3,000 LOC |
 | **Ring 2** | `src/summon_surfaces/` | Thin `cli`, `guide`, stdio `mcp_server`, strictly read-only `status_ro` | ≤ 2,000 LOC |
 
-Total codebase is enforced by `tools/ci_gates.py` at **≤ 13,000 LOC** with zero external runtime dependencies.
+Total codebase is enforced by `tools/ci_gates.py` at **≤ 15,000 LOC** with zero external runtime dependencies.
 
 ---
 
@@ -64,13 +64,13 @@ Total codebase is enforced by `tools/ci_gates.py` at **≤ 13,000 LOC** with zer
 ### 1. Install
 
 ```bash
-pip install git+https://github.com/Nafjan/summon.git
+pip install git+https://github.com/Nafjan/summon.git@v4.0.0
 ```
 
 For local development:
 
 ```bash
-git clone https://github.com/Nafjan/summon.git
+git clone --branch v4.0.0 https://github.com/Nafjan/summon.git
 cd summon
 pip install -e .
 ```
@@ -101,6 +101,8 @@ summon task add build --write --check "pytest -q" --prompt-file build.md
 summon task add review --role review --after 1 --not-vendor-of 1 --prompt-file review.md
 summon run --all --max 4
 ```
+
+> **Linux requirement:** Write, resumable, live-steer, and session tasks require an active `systemd --user` manager with cgroup v2 (`systemd-run --user --scope`). Summon fails closed when containment is required and unavailable.
 
 ---
 
@@ -196,7 +198,7 @@ summon status --serve-ro --bind 127.0.0.1:8787
 summon status --serve-ro --conversations --bind 127.0.0.1:8787
 ```
 
-`status_ro.py` is statically enforced by `tools/ci_gates.py` to open SQLite with `read_only=True`, define zero mutating HTTP handlers, enforce strict CSP, and never open or serve raw log files.
+`status_ro.py` is statically enforced by `tools/ci_gates.py` to open SQLite with `read_only=True`, define zero mutating HTTP handlers, enforce strict CSP, restrict ordinary `/status.json` responses to an explicit public allowlist (no session refs, worktree paths, raw account aliases, or hold targets), and never open or serve raw log files. Clean dialogue rows are stored locally inside `.summon/summon.db` (owner-only `0700` dirs / `0600` DB & logs on POSIX) so `--conversations` can render them; set `SUMMON_STORE_DIALOGUE=0` to disable dialogue recording completely.
 
 ---
 

@@ -158,8 +158,8 @@ class CodexAdapter:
             return ParsedTurn(ok=False, text=stderr.strip(), summary=truncate_summary(stderr.strip() or "missing turn.completed"),
                               served_model=served_model, served_vendor=canonical_vendor(served_model),
                               proof=proof, error_kind="no_result_event", usage=usage, session_id=sid, effort_served=effort_served)
-        text = last_text or err_msg or stderr.strip()
         ok = (exit_code == 0) and (not failed)
+        text = last_text if ok else (last_text or err_msg or stderr.strip())
         err_kind = None
         if not ok:
             low = f"{err_msg}\n{stderr}".lower()

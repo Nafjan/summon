@@ -256,6 +256,8 @@ def test_probe_cli_default_model_py310_toml_fallback(tmp_path: Path, monkeypatch
     [
         ('model = "demo-fast"\nnotify = [\n  "demo-notify",\n]\n', "demo-fast"),
         ('notify = [\n  "demo-notify",\n]\nmodel = "demo-fast"\n', "demo-fast"),
+        ('model = """demo-fast"""\n', "demo-fast"),
+        ('model = "demo-fast"\nmodel_context_window = 0x10000\n', "demo-fast"),
         ('model = false\n', None),
     ],
 )

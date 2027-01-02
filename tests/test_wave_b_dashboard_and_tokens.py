@@ -381,6 +381,153 @@ def test_ordinary_dashboard_hides_failed_answer_text(tmp_path: Path) -> None:
         srv.server_close()
 
 
+def test_two_connection_session_reservation_blocked_before_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from summon_adapters.base import AuthStatus, ParsedTurn, TurnCommand, TurnRequest
+    from summon_core.capacity import admit_and_reserve
+    import summon_core.runner as runner_mod
+
+    sid = "race-sess-2conn"
+
+    class _LateSessionStub:
+        name = "codex"
+        supports_read_only = True
+        isolation_level = "verified"
+        home_env_var = "CODEX_HOME"
+
+        def build_command(self, req: TurnRequest) -> TurnCommand:
+            return TurnCommand(argv=[sys.executable, "-c", "print('ok')"], env={}, stdin_text=None)
+
+        def parse_output(self, stdout: str, stderr: str, exit_code: int) -> ParsedTurn:
+            return ParsedTurn(ok=True, text="final prose", summary="ok", session_id=sid, proof="absent")
+
+        def probe_auth(self, account_home: str | None = None) -> AuthStatus:
+            return AuthStatus("authenticated", "ok")
+
+        def probe_quota(self, account_home: str | None = None) -> list:
+            return []
+
+    stub = _LateSessionStub()
+    orig_spawn = runner_mod.spawn_contained
+    orig_pin = runner_mod._pin_attempt_leases_indeterminate
+
+    def _uncontained_spawn(*a, **k):
+        cp = orig_spawn(*a, **k)
+        cp.contained = False
+        return cp
+
+    sr = tmp_path / ".summon"
+    race_checked: dict[str, object] = {}
+    with open_store(sr) as st:
+        st.upsert_account("a1", "codex", "default:codex", slots=2, auth="authenticated")
+        tid = st.add_task({"title": "ro-race", "prompt": "p", "cwd": str(tmp_path), "cli": "codex"})
+        t2 = st.add_task({"title": "rival-2conn", "prompt": "p", "cwd": str(tmp_path), "cli": "codex", "resume_ref": sid})
+        st._conn.execute(
+            "CREATE TRIGGER fail_lease BEFORE INSERT ON lease "
+            "BEGIN SELECT RAISE(ABORT, 'lease boom'); END"
+        )
+        st._conn.commit()
+
+        def _paused_pin(s_obj, task_id, attempt_id, reason):
+            # Clear fault and probe from a SECOND connection BEFORE pin or attempt.end executes.
+            with open_store(sr) as st2:
+                st2._conn.execute("DROP TRIGGER IF EXISTS fail_lease")
+                st2._conn.commit()
+                dec, aid2, _ = admit_and_reserve(st2, t2, "sup:2", lease_resource=f"session:codex:{sid}")
+                race_checked["action"] = dec.action
+                race_checked["aid2"] = aid2
+            return orig_pin(s_obj, task_id, attempt_id, reason)
+
+        monkeypatch.setattr("summon_core.capacity.get_adapter", lambda _n: stub)
+        monkeypatch.setattr("summon_core.runner.get_adapter", lambda _n: stub)
+        monkeypatch.setattr(runner_mod, "spawn_contained", _uncontained_spawn)
+        monkeypatch.setattr(runner_mod, "stop_tree", lambda *_a, **_k: False)
+        monkeypatch.setattr(runner_mod, "_pin_attempt_leases_indeterminate", _paused_pin)
+
+        res = execute_task(st, tid, sr, repo_cwd=tmp_path)
+        assert res["state"] == "unknown"
+        assert res.get("resume_ref") == sid
+        assert race_checked == {"action": "hold", "aid2": None}
+
+
+def test_redaction_1mb_linear_time_and_precision() -> None:
+    import time
+    from summon_core.digest import clean_dialogue_text
+
+    mb = 1_000_000
+    payloads = {
+        "hex": "a1b2c3d4" * (mb // 8),
+        "dots": "a." * (mb // 2),
+        "id_dash": "id-" * (mb // 3),
+        "b64url": "AbC0_xYz-" * (mb // 9),
+        "b64url_kv": "AbC0_xYz-" * (mb // 9) + " key:val",
+    }
+    for name, body in payloads.items():
+        t0 = time.monotonic()
+        _ = redact_secrets(body)
+        _ = clean_dialogue_text(body)
+        dt = time.monotonic() - t0
+        assert dt < 1.0, f"redaction too slow for {name}: {dt:.2f}s"
+
+    # Quoted JSON, truncated PEM, and secret straddling clean_dialogue_text cutoff
+    j_raw = '{"api_key": "supersecret12345", "nested": {"password": "my_json_password"}}'
+    j_out = redact_secrets(j_raw)
+    assert "supersecret12345" not in j_out and "my_json_password" not in j_out
+    pem_trunc = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0123456789abcdef\n"
+    pem_out = redact_secrets(pem_trunc)
+    assert "MIIEowIBAAKCAQEA" not in pem_out and "<redacted>" in pem_out
+    cutoff_txt = ("x " * 7990) + "sk-ant-api03-abcdefghijklmnop1234567890 trailing"
+    cut_out = clean_dialogue_text(cutoff_txt)
+    assert "sk-ant-" not in cut_out and "abcdefghijklmnop" not in cut_out
+
+    # Preserve ordinary prose and hyphenated identifiers
+    for prose in (
+        "This uses basic authentication for local requests.",
+        "Keep the token budget small when polling status.",
+        "See disk-usage-report for details.",
+    ):
+        assert redact_secrets(prose) == prose
+
+
+def test_ordinary_dashboard_public_allowlist_and_dialogue_toggle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sr = tmp_path / ".summon"
+    with open_store(sr) as st:
+        st.upsert_account("my-private-alias", "claude", "default:claude", slots=2, auth="authenticated")
+        tid = st.add_task({"title": "public-title", "prompt": "p", "cwd": str(tmp_path), "cli": "claude"})
+        st.record_task_session(
+            tid,
+            {"account": "my-private-alias", "session_id": "PRIVATE_SESSION_REF_123", "cli": "claude"},
+            worktree="/secret/worktree/path",
+        )
+        st._conn.execute(
+            "INSERT INTO attempt(task, account, started, ended, resume_ref) VALUES (?, 'my-private-alias', 1, 2, 'PRIVATE_SESSION_REF_123')",
+            (tid,),
+        )
+        st._conn.execute(
+            "INSERT INTO hold(kind, target, reason, active, created) VALUES ('cooldown', 'my-private-alias', 'PRIVATE_HOLD_REASON', 1, 1)"
+        )
+        st._conn.commit()
+        monkeypatch.setenv("SUMMON_STORE_DIALOGUE", "0")
+        assert st.append_dialogue(tid, "user", "SHOULD_NOT_STORE") is None
+        st.upsert_attempt_dialogue(tid, 1, "SHOULD_NOT_STORE_EITHER")
+        assert st.list_dialogue(tid) == []
+    srv = build_server(sr, host="127.0.0.1", port=0, show_conversations=False)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/status.json", timeout=3) as r:
+            snap_txt = r.read().decode("utf-8")
+        for needle in ("PRIVATE_SESSION_REF_123", "/secret/worktree/path", "my-private-alias", "PRIVATE_HOLD_REASON"):
+            assert needle not in snap_txt
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_expanded_secret_redaction_and_grouped_cap_and_posix_mode(tmp_path: Path) -> None:
     import os
     samples = {
@@ -413,4 +560,34 @@ def test_expanded_secret_redaction_and_grouped_cap_and_posix_mode(tmp_path: Path
     assert res.get("failure_groups")
 
     if os.name != "nt":
-        assert ((sr / "summon.db").stat().st_mode & 0o777) == 0o600
+        from summon_core.store import ensure_private_dir, open_private_binary, write_private_bytes
+
+        old_umask = os.umask(0o002)
+        try:
+            ps_root = tmp_path / "perm_store"
+            with open_store(ps_root) as st_p:
+                logs_d = ps_root / "logs"
+                ensure_private_dir(logs_d)
+                att_log = logs_d / "attempt-1.log"
+                with open_private_binary(att_log) as fh:
+                    fh.write(b"ok\n")
+                gate_log = logs_d / "gate-1.log"
+                write_private_bytes(gate_log, b"ok\n")
+            assert (ps_root.stat().st_mode & 0o777) == 0o700
+            assert (logs_d.stat().st_mode & 0o777) == 0o700
+            assert ((ps_root / "summon.db").stat().st_mode & 0o777) == 0o600
+            assert (att_log.stat().st_mode & 0o777) == 0o600
+            assert (gate_log.stat().st_mode & 0o777) == 0o600
+            # Existing permissive stores & logs get tightened on writable reopen
+            os.chmod(ps_root, 0o755)
+            os.chmod(logs_d, 0o755)
+            os.chmod(ps_root / "summon.db", 0o644)
+            os.chmod(att_log, 0o664)
+            with open_store(ps_root):
+                pass
+            assert (ps_root.stat().st_mode & 0o777) == 0o700
+            assert (logs_d.stat().st_mode & 0o777) == 0o700
+            assert ((ps_root / "summon.db").stat().st_mode & 0o777) == 0o600
+            assert (att_log.stat().st_mode & 0o777) == 0o600
+        finally:
+            os.umask(old_umask)

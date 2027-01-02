@@ -23,6 +23,11 @@ _QUIET_STALL_MS = 5 * 60 * 1000
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 _TASK_HTML_RE = re.compile(r"^/task/(\d+)$")
 _TASK_JSON_RE = re.compile(r"^/task/(\d+)\.json$")
+_PUBLIC_TASK_KEYS = (
+    "id", "goal", "state", "phase", "age_s", "tool", "child_alive",
+    "cli", "model", "served", "effort", "steer_mode", "head",
+    "dirty_files", "unread_mail", "due", "date_moves", "eligible_accounts", "why",
+)
 
 
 def _read_snapshot(state_root: Path, *, show_conversations: bool = False) -> dict[str, Any]:
@@ -80,10 +85,10 @@ def _read_snapshot(state_root: Path, *, show_conversations: bool = False) -> dic
             (ts,),
         )
         accts = []
-        for a in store.list_accounts():
+        for idx, a in enumerate(store.list_accounts(), start=1):
             mstate = inspect_account_model_state(a)
             accts.append({
-                "alias": a["alias"],
+                "alias": a["alias"] if show_conversations else f"acct-{idx}",
                 "cli": a["cli"],
                 "auth": a["auth"],
                 "slots": int(a.get("slots") or 1),
@@ -127,6 +132,7 @@ def _read_snapshot(state_root: Path, *, show_conversations: bool = False) -> dic
                     rec["why"] = raw_why.split(":", 1)[0][:40]
                 else:
                     rec.pop("why", None)
+                rec = {k: rec[k] for k in _PUBLIC_TASK_KEYS if k in rec}
             tasks_out.append(rec)
         try:
             hotspots = failure_hotspots(store, window_min=60, limit=5)
@@ -138,7 +144,10 @@ def _read_snapshot(state_root: Path, *, show_conversations: bool = False) -> dic
             "SELECT id, kind, target, reason, until_ms FROM hold WHERE active = 1 AND (until_ms IS NULL OR until_ms > ?) ORDER BY id DESC LIMIT 20",
             (ts,),
         )
-        holds = [dict(h) if show_conversations else {**dict(h), "reason": ""} for h in hold_rows]
+        holds = [
+            dict(h) if show_conversations else {"id": int(h["id"]), "kind": str(h["kind"]), "until_ms": h["until_ms"]}
+            for h in hold_rows
+        ]
         return {
             "schema": "summon.v2",
             "conversations_enabled": bool(show_conversations),
